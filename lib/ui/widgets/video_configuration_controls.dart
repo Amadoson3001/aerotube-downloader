@@ -10,14 +10,23 @@ import '../../models/video_info.dart';
 import '../../providers/video_provider.dart';
 import '../components/components.dart';
 
+final Expando<Map<String, List<SubtitleTrack>>> _sortedSubtitlesCache =
+    Expando<Map<String, List<SubtitleTrack>>>('sortedSubtitlesCache');
+
 /// Sorts [subtitles] so tracks matching [preferred] language code appear first,
-/// breaking ties alphabetically by display name.
+/// breaking ties alphabetically by display name. Cached weakly per list+lang.
 List<SubtitleTrack> sortSubtitlesByPreference(
   List<SubtitleTrack> subtitles,
   String preferred,
 ) {
-  if (preferred.isEmpty || preferred == 'auto') return subtitles;
+  if (preferred.isEmpty || preferred == 'auto' || subtitles.length <= 1) {
+    return subtitles;
+  }
   final prefLower = preferred.toLowerCase();
+  final perList = _sortedSubtitlesCache[subtitles] ??= {};
+  final cached = perList[prefLower];
+  if (cached != null) return cached;
+
   final copy = List<SubtitleTrack>.from(subtitles);
   copy.sort((a, b) {
     final aPref = a.languageCode.toLowerCase().startsWith(prefLower);
@@ -25,7 +34,7 @@ List<SubtitleTrack> sortSubtitlesByPreference(
     if (aPref == bPref) return a.name.compareTo(b.name);
     return aPref ? -1 : 1;
   });
-  return copy;
+  return perList[prefLower] = List<SubtitleTrack>.unmodifiable(copy);
 }
 
 class DownloadModeControls extends StatelessWidget {

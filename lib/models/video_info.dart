@@ -119,6 +119,8 @@ class VideoInfo with VideoDisplayItem {
   FormatInfo? _bestVideoFormatCached;
   bool _bestVideoFormatComputed = false;
   List<AudioQuality>? _availableAudioQualitiesCached;
+  final Map<AudioQuality, List<FormatInfo>> _audioForQualityCache = {};
+  final Map<AudioQuality, FormatInfo?> _bestAudioForQualityCache = {};
 
   @override
   String get author => channel;
@@ -370,50 +372,66 @@ class VideoInfo with VideoDisplayItem {
     return '$viewCount views';
   }
 
-  /// Get audio formats filtered by quality tier
+  /// Get audio formats filtered by quality tier (cached per quality).
   List<FormatInfo> getAudioFormatsForQuality(AudioQuality quality) {
+    final cached = _audioForQualityCache[quality];
+    if (cached != null) return cached;
+
     final audioFormats = audioOnlyFormats;
-    if (audioFormats.isEmpty) return [];
+    if (audioFormats.isEmpty) {
+      return _audioForQualityCache[quality] = const [];
+    }
 
     // Filter by bitrate matching the quality tier
     final filtered = audioFormats
         .where((f) => quality.matchesBitrate(f.audioBitrate))
-        .toList();
+        .toList(growable: false);
 
     // If no formats match the tier, return all available so user can still
     // select different codecs (Opus, AAC, MP3, etc.)
-    if (filtered.isEmpty) {
-      return audioFormats;
-    }
-
-    return filtered;
+    final result = filtered.isEmpty ? audioFormats : List<FormatInfo>.unmodifiable(filtered);
+    return _audioForQualityCache[quality] = result;
   }
 
-  /// Get best audio format for a quality tier — avoids sorting via linear scan.
+  /// Get best audio format for a quality tier — cached and avoids sorting.
   FormatInfo? getBestAudioForQuality(AudioQuality quality) {
+    if (_bestAudioForQualityCache.containsKey(quality)) {
+      return _bestAudioForQualityCache[quality];
+    }
     final formats = getAudioFormatsForQuality(quality);
     if (formats.isEmpty) {
       final all = audioOnlyFormats;
-      return all.isNotEmpty ? all.first : null;
+      return _bestAudioForQualityCache[quality] = all.isNotEmpty ? all.first : null;
     }
-    // Prefer original (untagged) tracks over dubbed language tracks.
-    final originals = formats.where((f) => !f.hasLanguageTag).toList();
-    final pool = originals.isNotEmpty ? originals : formats;
-    var best = pool.first;
+    // Prefer original (untagged) tracks over dubbed language tracks without
+    // allocating a temporary filtered list.
+    bool hasOriginal = false;
+    for (final f in formats) {
+      if (!f.hasLanguageTag) {
+        hasOriginal = true;
+        break;
+      }
+    }
+    FormatInfo? best;
     if (quality == AudioQuality.low) {
       const unknownBitrate = 1 << 30;
-      for (final f in pool) {
-        if ((f.audioBitrate ?? unknownBitrate) <
-            (best.audioBitrate ?? unknownBitrate)) {
+      for (final f in formats) {
+        if (hasOriginal && f.hasLanguageTag) continue;
+        if (best == null ||
+            (f.audioBitrate ?? unknownBitrate) <
+                (best.audioBitrate ?? unknownBitrate)) {
           best = f;
         }
       }
     } else {
-      for (final f in pool) {
-        if ((f.audioBitrate ?? 0) > (best.audioBitrate ?? 0)) best = f;
+      for (final f in formats) {
+        if (hasOriginal && f.hasLanguageTag) continue;
+        if (best == null || (f.audioBitrate ?? 0) > (best.audioBitrate ?? 0)) {
+          best = f;
+        }
       }
     }
-    return best;
+    return _bestAudioForQualityCache[quality] = best;
   }
 
   /// Get available audio quality tiers for this video — lazy cached.
@@ -437,17 +455,29 @@ class VideoInfo with VideoDisplayItem {
 
   /// Apply a HEAD-probed content-length to a format and clear derived caches.
   void applyProbedSize(String formatId, int bytes) {
+    applyProbedSizes({formatId: bytes});
+  }
+
+  /// Apply multiple HEAD-probed content-lengths in one pass so derived caches
+  /// are invalidated at most once.
+  bool applyProbedSizes(Map<String, int> probedByFormatId) {
+    if (probedByFormatId.isEmpty) return false;
     bool changed = false;
     for (int i = 0; i < formats.length; i++) {
-      if (formats[i].formatId == formatId) {
-        if (formats[i].filesize == bytes || formats[i].filesizeApprox == bytes) return;
-        formats[i] = formats[i].copyWithProbedSize(bytes);
-        changed = true;
-        break;
+      final bytes = probedByFormatId[formats[i].formatId];
+      if (bytes == null) continue;
+      if (formats[i].filesize == bytes || formats[i].filesizeApprox == bytes) {
+        continue;
       }
+      formats[i] = formats[i].copyWithProbedSize(bytes);
+      changed = true;
     }
-    if (!changed) return;
-    // Clear lazy caches so they recompute with probed size
+    if (!changed) return false;
+    _invalidateDerivedCaches();
+    return true;
+  }
+
+  void _invalidateDerivedCaches() {
     _videoOnlyCached = null;
     _audioOnlyCached = null;
     _combinedCached = null;
@@ -455,6 +485,8 @@ class VideoInfo with VideoDisplayItem {
     _bestVideoFormatCached = null;
     _bestVideoFormatComputed = false;
     _availableAudioQualitiesCached = null;
+    _audioForQualityCache.clear();
+    _bestAudioForQualityCache.clear();
   }
 }
 
@@ -564,10 +596,12 @@ class FormatInfo {
   /// Stable sort key so same-language tracks group together.
   String get languageSortKey => (language ?? '').trim().toLowerCase();
 
+  static final RegExp _langSeparatorPattern = RegExp(r'[-_]');
+
   /// Short badge for UI chips: "EN", "AR", … Null when untagged (original).
   String? get languageBadge {
     if (!hasLanguageTag) return null;
-    final base = language!.trim().split(RegExp(r'[-_]')).first;
+    final base = language!.trim().split(_langSeparatorPattern).first;
     return base.isEmpty ? null : base.toUpperCase();
   }
 
@@ -576,7 +610,7 @@ class FormatInfo {
   String? get languageDisplayName {
     if (!hasLanguageTag) return null;
     final raw = language!.trim();
-    final base = raw.split(RegExp(r'[-_]')).first.toLowerCase();
+    final base = raw.split(_langSeparatorPattern).first.toLowerCase();
     return languageNameForCode(base) ?? raw;
   }
 
@@ -777,9 +811,8 @@ class FormatInfo {
   String formattedEstimatedFilesize(int? durationSec) {
     final est = estimatedFilesize(durationSec);
     if (est != null) {
-      final isEst = isEstimated(durationSec);
       final str = _formatBytes(est);
-      return isEst ? '~$str' : str;
+      return filesize == null ? '~$str' : str;
     }
     // Fallback: show bitrate when size cannot be computed (e.g. live / missing duration)
     final kbps = tbr ?? videoBitrate?.toDouble() ?? audioBitrate?.toDouble() ?? _heuristicBitrateKbps();

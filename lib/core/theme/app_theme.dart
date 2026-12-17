@@ -25,15 +25,15 @@ class AppTheme {
   static const double _radiusOverlay = AeroRadius.lg;
   static const double _radiusFab = AeroRadius.lg;
 
-  static ThemeData get darkTheme =>
+  static final ThemeData darkTheme =
       _buildTheme(AeroColors.dark, Brightness.dark);
 
-  static ThemeData get lightTheme =>
+  static final ThemeData lightTheme =
       _buildTheme(AeroColors.light, Brightness.light);
 
   /// AMOLED dark variant: pure-black background for OLED power saving.
   /// Same component styling as [darkTheme]; only the palette differs.
-  static ThemeData get amoledDarkTheme =>
+  static final ThemeData amoledDarkTheme =
       _buildTheme(AeroColors.amoled, Brightness.dark);
 
   /// Single builder so motion and component configuration can never drift

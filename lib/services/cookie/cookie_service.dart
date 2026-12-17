@@ -10,13 +10,35 @@ class CookieService {
 
   bool _isLoggedIn = false;
   DateTime? _lastLoginTime;
+  DateTime? _lastStatusCheck;
+  Future<void>? _initFuture;
+  Future<void>? _statusCheckInFlight;
+  static const Duration _statusCacheTtl = Duration(seconds: 3);
 
-  Future<void> init() async {
-    // Initial check
-    await _checkLoginStatus();
+  Future<void> init() {
+    return _initFuture ??= _checkLoginStatus(force: true);
   }
 
-  Future<void> _checkLoginStatus() async {
+  Future<void> _checkLoginStatus({bool force = false}) {
+    if (!force &&
+        _lastStatusCheck != null &&
+        DateTime.now().difference(_lastStatusCheck!) < _statusCacheTtl) {
+      return Future<void>.value();
+    }
+    final existing = _statusCheckInFlight;
+    if (existing != null) return existing;
+
+    final future = _checkLoginStatusImpl();
+    _statusCheckInFlight = future;
+    future.whenComplete(() {
+      if (identical(_statusCheckInFlight, future)) {
+        _statusCheckInFlight = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _checkLoginStatusImpl() async {
     if (PlatformUtils.isMobile) {
       // On mobile, check if we have YouTube cookies
       final cookies = await CookieManager.instance().getCookies(
@@ -38,12 +60,14 @@ class CookieService {
     } else {
       final userDataPath = await webViewPath;
       if (userDataPath != null) {
-        // WebView2 on Windows stores cookies in Default/Network/Cookies or similar
-        // But we just check if the directory has content which implies usage
+        // WebView2 on Windows stores cookies in Default/Network/Cookies or similar.
+        // Use async I/O and short-circuit on the first entry (dir.list().isEmpty)
+        // instead of blocking the UI isolate with dir.listSync() across hundreds
+        // of Chromium profile files.
         final dir = Directory(userDataPath);
-        if (dir.existsSync() && dir.listSync().isNotEmpty) {
+        if (await dir.exists() && !(await dir.list(followLinks: false).isEmpty)) {
           _isLoggedIn = true;
-          _lastLoginTime = dir.statSync().modified; // Approximation
+          _lastLoginTime = (await dir.stat()).modified;
         } else {
           _isLoggedIn = false;
           _lastLoginTime = null;
@@ -53,6 +77,7 @@ class CookieService {
         _lastLoginTime = null;
       }
     }
+    _lastStatusCheck = DateTime.now();
   }
 
   Future<bool> get isLoggedIn async {
@@ -73,8 +98,8 @@ class CookieService {
       // Use a consistent path for the cookies file
       // We want a directory for the WebView user data, not just a file
       final userDataDir = Directory(p.join(dir.path, 'webview_cookies'));
-      if (!userDataDir.existsSync()) {
-        userDataDir.createSync(recursive: true);
+      if (!await userDataDir.exists()) {
+        await userDataDir.create(recursive: true);
       }
       _cachedWebViewPath = userDataDir.path;
       return _cachedWebViewPath;
@@ -102,7 +127,7 @@ class CookieService {
   Future<String?> get cookieFilePath async {
     final dir = await getApplicationSupportDirectory();
     final cookieFile = File(p.join(dir.path, 'cookies.txt'));
-    return cookieFile.existsSync() ? cookieFile.path : null;
+    return await cookieFile.exists() ? cookieFile.path : null;
   }
 
   Future<void> clearCookies() async {
@@ -126,5 +151,7 @@ class CookieService {
       }
     }
     _isLoggedIn = false;
+    _lastLoginTime = null;
+    _lastStatusCheck = null;
   }
 }

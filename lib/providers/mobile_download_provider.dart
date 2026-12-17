@@ -13,6 +13,7 @@ import '../core/utils/downloaded_file_finder.dart';
 import '../core/utils/error_helper.dart';
 import '../models/download_item.dart';
 import '../models/download_mode.dart';
+import 'download_save_queue.dart';
 import 'download_utils.dart';
 import '../providers/platform_settings_provider.dart';
 import '../services/core/android_storage_service.dart';
@@ -35,8 +36,11 @@ class MobileDownloadProvider extends ChangeNotifier
   final LoggingService _logger = LoggingService();
   final PlatformSettingsProvider? _settingsProvider;
   final NotificationService? _notificationService;
+  final Future<void>? _hiveReady;
 
   final List<DownloadItem> _downloads = [];
+  // O(1) id -> index lookup so native progress ticks & UI slots never scan 200+ history items.
+  final Map<String, int> _downloadIndexById = {};
   final Map<String, StreamController<double>> _progressControllers = {};
   final Map<String, String> _processToDownloadId = {};
   StreamSubscription<Map<String, dynamic>>? _nativeEventsSubscription;
@@ -44,6 +48,28 @@ class MobileDownloadProvider extends ChangeNotifier
   Box<DownloadItem>? _activeBox;
 
   final Set<String> _currentlyProcessingIds = {};
+
+  // Precompiled regexes — eliminates 5+ RegExp compilations per native progress tick.
+  static final RegExp _speedBytesRegex = RegExp(
+    r'at\s+([0-9]*\.?[0-9]+)\s*([KMG]?i?)B/s',
+    caseSensitive: false,
+  );
+  static final RegExp _percentRegex = RegExp(r'(\d+\.?\d*)%');
+  static final RegExp _sizeRegex = RegExp(r'of\s+([0-9.]+\s*[KMG]i?B)');
+  static final RegExp _speedTextRegex = RegExp(r'at\s+([0-9.]+\s*[KMG]?i?B/s)');
+  static final RegExp _etaRegex = RegExp(r'ETA\s+(\S+)');
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
+  static final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Per-download foreground notification throttle so progress ticks don't spam
+  // Android Binder IPC (native DownloadService also throttles at 1 Hz).
+  final Map<String, DateTime> _lastFgNotifyAt = {};
+  static const Duration _fgNotifyThrottle = Duration(milliseconds: 1000);
+
+  // Cached temp dir path & short-TTL disk-space cache.
+  String? _cachedTempDirPath;
+  final Map<String, ({int bytes, DateTime at})> _diskSpaceCache = {};
+  static const Duration _diskSpaceCacheTtl = Duration(seconds: 30);
 
   bool _isDisposed = false;
   bool _isInitialized = false;
@@ -57,12 +83,14 @@ class MobileDownloadProvider extends ChangeNotifier
   // PF2 fix: cached unmodifiable/filtered views for select identity stability
   List<DownloadItem>? _cachedDownloads;
   List<DownloadItem>? _cachedActiveDownloads;
+  List<String>? _cachedActiveDownloadIds;
   List<DownloadItem>? _cachedCompletedDownloads;
   List<DownloadItem>? _cachedFailedDownloads;
   List<DownloadItem>? _cachedCancelledDownloads;
   List<DownloadItem>? _cachedHistoryDownloads;
   bool _downloadsDirty = true;
   bool _activeDirty = true;
+  bool _activeIdsDirty = true;
   bool _completedDirty = true;
   bool _failedDirty = true;
   bool _cancelledDirty = true;
@@ -98,15 +126,35 @@ class MobileDownloadProvider extends ChangeNotifier
     notifyListeners();
   }
 
+  void _rebuildDownloadIndex() {
+    _downloadIndexById.clear();
+    for (int i = 0; i < _downloads.length; i++) {
+      _downloadIndexById[_downloads[i].id] = i;
+    }
+  }
+
+  // Structural edits rebuild the index. Late events for removed IDs are
+  // ordinary misses and must not reindex the entire queue.
+  int _indexOfDownload(String id) => _downloadIndexById[id] ?? -1;
+
   void _markDownloadsDirty() {
+    _rebuildDownloadIndex();
+    _markStatusDirty();
+  }
+
+  // Replacing an item in place leaves every ID at the same index.
+  void _markStatusDirty() {
     _downloadsDirty = true;
     _activeDirty = true;
+    _activeIdsDirty = true;
     _completedDirty = true;
     _failedDirty = true;
     _cancelledDirty = true;
     _historyDirty = true;
   }
 
+  /// Marks active item fields dirty (progress/speed/statusText) without
+  /// invalidating [activeDownloadIds] list identity or history views.
   void _markActiveOnlyDirty() {
     _downloadsDirty = true;
     _activeDirty = true;
@@ -123,8 +171,10 @@ class MobileDownloadProvider extends ChangeNotifier
     CookieService? cookieService, // kept for signature compatibility
     PlatformSettingsProvider? settingsProvider,
     NotificationService? notificationService,
+    Future<void>? hiveReady,
   }) : _settingsProvider = settingsProvider,
-       _notificationService = notificationService {
+       _notificationService = notificationService,
+       _hiveReady = hiveReady {
     final settings = _settingsProvider;
     if (settings != null) {
       _maxConcurrentDownloads = settings.maxConcurrentDownloads;
@@ -163,30 +213,40 @@ class MobileDownloadProvider extends ChangeNotifier
   List<DownloadItem> get activeDownloads {
     if (_activeDirty || _cachedActiveDownloads == null) {
       _cachedActiveDownloads = List.unmodifiable(
-        _downloads.where((d) => isActiveDownloadStatus(d.status)).toList(),
+        _downloads.where((d) => isActiveDownloadStatus(d.status)),
       );
       _activeDirty = false;
     }
     return _cachedActiveDownloads!;
   }
 
-  /// Ordered list of active download IDs for targeted list-slot subscriptions.
-  List<String> get activeDownloadIds =>
-      activeDownloads.map((d) => d.id).toList(growable: false);
-
-  /// Look up a single active download by [id] so card widgets can subscribe
-  /// only to their own item updates.
-  DownloadItem? activeDownloadById(String id) {
-    for (final d in activeDownloads) {
-      if (d.id == id) return d;
+  /// Cached ordered list of active download IDs — identity-stable across
+  /// 10 Hz progress ticks; only rebuilt when list membership/order changes.
+  List<String> get activeDownloadIds {
+    if (_activeIdsDirty || _cachedActiveDownloadIds == null) {
+      _cachedActiveDownloadIds = List<String>.unmodifiable(
+        _downloads
+            .where((d) => isActiveDownloadStatus(d.status))
+            .map((d) => d.id),
+      );
+      _activeIdsDirty = false;
     }
-    return null;
+    return _cachedActiveDownloadIds!;
+  }
+
+  /// O(1) lookup of a single active download by [id] so card widgets can
+  /// subscribe only to their own item updates.
+  DownloadItem? activeDownloadById(String id) {
+    final idx = _indexOfDownload(id);
+    if (idx == -1) return null;
+    final item = _downloads[idx];
+    return isActiveDownloadStatus(item.status) ? item : null;
   }
 
   List<DownloadItem> get completedDownloads {
     if (_completedDirty || _cachedCompletedDownloads == null) {
       _cachedCompletedDownloads = List.unmodifiable(
-        _downloads.where((d) => d.status == DownloadStatus.completed).toList(),
+        _downloads.where((d) => d.status == DownloadStatus.completed),
       );
       _completedDirty = false;
     }
@@ -196,7 +256,7 @@ class MobileDownloadProvider extends ChangeNotifier
   List<DownloadItem> get failedDownloads {
     if (_failedDirty || _cachedFailedDownloads == null) {
       _cachedFailedDownloads = List.unmodifiable(
-        _downloads.where((d) => d.status == DownloadStatus.failed).toList(),
+        _downloads.where((d) => d.status == DownloadStatus.failed),
       );
       _failedDirty = false;
     }
@@ -206,7 +266,7 @@ class MobileDownloadProvider extends ChangeNotifier
   List<DownloadItem> get cancelledDownloads {
     if (_cancelledDirty || _cachedCancelledDownloads == null) {
       _cachedCancelledDownloads = List.unmodifiable(
-        _downloads.where((d) => d.status == DownloadStatus.cancelled).toList(),
+        _downloads.where((d) => d.status == DownloadStatus.cancelled),
       );
       _cancelledDirty = false;
     }
@@ -216,7 +276,7 @@ class MobileDownloadProvider extends ChangeNotifier
   List<DownloadItem> get historyDownloads {
     if (_historyDirty || _cachedHistoryDownloads == null) {
       _cachedHistoryDownloads = List.unmodifiable(
-        _downloads.where((d) => isTerminalDownloadStatus(d.status)).toList(),
+        _downloads.where((d) => isTerminalDownloadStatus(d.status)),
       );
       _historyDirty = false;
     }
@@ -239,6 +299,13 @@ class MobileDownloadProvider extends ChangeNotifier
     if (_initCompleter != null) return _initCompleter!.future;
     _initCompleter = Completer<void>();
     try {
+      if (_hiveReady != null) {
+        await _hiveReady;
+      }
+      if (_isDisposed) {
+        if (!_initCompleter!.isCompleted) _initCompleter!.complete();
+        return;
+      }
       await _initHistoryStorage();
       await _initBackground();
       _isInitialized = true;
@@ -426,43 +493,47 @@ class MobileDownloadProvider extends ChangeNotifier
       ..addAll(preInitActive)
       ..addAll(persistedHistory);
 
-    // Restore orphaned in-flight downloads from active box as paused
-    await _restoreOrphanedDownloads();
     _markDownloadsDirty();
+
+    // Restore orphaned in-flight downloads from active box as paused
+    await _restoreOrphanedDownloads(notify: false);
     notifyListeners();
   }
 
-  Future<void>? _activeSaveChain;
+  final _activeSaves = DownloadSaveQueue();
 
-  /// Persist all active (non-terminal) downloads to Hive active box so they survive process kills.
-  /// Saves are serialized so overlapping calls cannot interleave deleteAll and put.
-  Future<void> _saveActiveDownloads() {
-    final previous = _activeSaveChain ?? Future<void>.value();
-    final next = previous.catchError((Object _) {}).then((_) => _saveActiveDownloadsBody());
-    _activeSaveChain = next;
-    return next;
-  }
+  Future<void> _saveActiveDownloads() =>
+      _activeSaves.schedule(_saveActiveDownloadsBody);
 
   Future<void> _saveActiveDownloadsBody() async {
     final box = _activeBox;
     if (box == null || !box.isOpen) return;
 
     try {
-      final activeItems = _downloads
-          .where((d) => !_isTerminalStatus(d.status))
-          .toList();
-      final currentKeys = box.keys.toSet();
-      final activeIds = activeItems.map((item) => item.id).toSet();
+      final toPut = <String, DownloadItem>{};
+      for (final d in _downloads) {
+        if (!_isTerminalStatus(d.status)) {
+          if (!identical(box.get(d.id), d)) {
+            toPut[d.id] = d;
+          }
+        }
+      }
 
       // Delete any items from active box that are no longer active
-      final keysToDelete = currentKeys.difference(activeIds);
+      final keysToDelete = <dynamic>[];
+      for (final key in box.keys) {
+        final index = _downloadIndexById[key];
+        if (index == null || _isTerminalStatus(_downloads[index].status)) {
+          keysToDelete.add(key);
+        }
+      }
       if (keysToDelete.isNotEmpty) {
         await box.deleteAll(keysToDelete);
       }
 
-      // Save/update all current active items
-      for (final item in activeItems) {
-        await box.put(item.id, item);
+      // Batch-write only changed active items (eliminates O(N^2) Hive flushes)
+      if (toPut.isNotEmpty) {
+        await box.putAll(toPut);
       }
     } catch (e, stackTrace) {
       _logger.warning(
@@ -495,7 +566,7 @@ class MobileDownloadProvider extends ChangeNotifier
   /// when the process was killed should be restored with status DownloadStatus.paused
   /// ('Interrupted by app close - tap to resume').
   /// Existing partial download files (.part / .ytdl) are retained on disk.
-  Future<void> _restoreOrphanedDownloads() async {
+  Future<void> _restoreOrphanedDownloads({bool notify = true}) async {
     final box = _activeBox;
     if (box == null || !box.isOpen) return;
 
@@ -526,11 +597,13 @@ class MobileDownloadProvider extends ChangeNotifier
 
     const interruptedMsg = 'Interrupted by app close - tap to resume';
     final List<DownloadItem> restoredActive = [];
+    final toPut = <String, DownloadItem>{};
+    final toDelete = <dynamic>[];
 
     for (final item in orphans) {
       if (_isTerminalStatus(item.status)) {
         await _persistHistoryItem(item);
-        await box.delete(item.id);
+        toDelete.add(item.id);
         continue;
       }
 
@@ -548,8 +621,14 @@ class MobileDownloadProvider extends ChangeNotifier
           error: interruptedMsg,
         );
         restoredActive.add(restored);
-        await box.put(restored.id, restored);
+        toPut[restored.id] = restored;
       }
+    }
+    if (toDelete.isNotEmpty) {
+      await box.deleteAll(toDelete);
+    }
+    if (toPut.isNotEmpty) {
+      await box.putAll(toPut);
     }
 
     final restoredIds = restoredActive.map((d) => d.id).toSet();
@@ -569,7 +648,9 @@ class MobileDownloadProvider extends ChangeNotifier
       ..addAll(terminalHistory);
 
     _markDownloadsDirty();
-    notifyListeners();
+    if (notify) {
+      notifyListeners();
+    }
   }
 
   @visibleForTesting
@@ -602,14 +683,12 @@ class MobileDownloadProvider extends ChangeNotifier
       }
       if (entries.length > 200) {
         entries.sort(
-          (a, b) => (a.value.completedDate ?? DateTime(1970)).compareTo(
-            b.value.completedDate ?? DateTime(1970),
+          (a, b) => (a.value.completedDate ?? _epoch).compareTo(
+            b.value.completedDate ?? _epoch,
           ),
         );
         final excess = entries.length - 200;
-        for (int i = 0; i < excess; i++) {
-          await box.delete(entries[i].key);
-        }
+        await box.deleteAll(entries.take(excess).map((e) => e.key));
       }
     }
   }
@@ -796,21 +875,16 @@ class MobileDownloadProvider extends ChangeNotifier
         for (final d in _downloads)
           if (!_isTerminalStatus(d.status)) d.url,
       };
-      final seenUrls = <String>{};
-
+  
       final nextStatus = runningDownloadsCount >= _maxConcurrentDownloads
           ? DownloadStatus.queued
           : DownloadStatus.pending;
 
       var added = 0;
       for (final entry in items) {
-        if (entry.url.isEmpty ||
-            seenUrls.contains(entry.url) ||
-            activeUrls.contains(entry.url)) {
+        if (entry.url.isEmpty || !activeUrls.add(entry.url)) {
           continue;
         }
-        seenUrls.add(entry.url);
-        activeUrls.add(entry.url);
 
         _downloads.add(
           DownloadItem(
@@ -922,10 +996,10 @@ class MobileDownloadProvider extends ChangeNotifier
         if (safePath != item.outputPath) {
           final updated = item.copyWith(outputPath: safePath);
           item = updated;
-          final idx = _downloads.indexWhere((d) => d.id == item.id);
-          if (idx != -1) {
+          final idx = _indexOfDownload(item.id);
+          if (idx != -1 && isQueuedDownloadStatus(_downloads[idx].status)) {
             _downloads[idx] = updated;
-            _markDownloadsDirty();
+            _markActiveOnlyDirty();
             await _saveActiveDownloads();
           }
           _logger.showUserLog(
@@ -938,10 +1012,10 @@ class MobileDownloadProvider extends ChangeNotifier
         if (safePath != item.outputPath) {
           final updated = item.copyWith(outputPath: safePath);
           item = updated;
-          final idx = _downloads.indexWhere((d) => d.id == item.id);
-          if (idx != -1) {
+          final idx = _indexOfDownload(item.id);
+          if (idx != -1 && isQueuedDownloadStatus(_downloads[idx].status)) {
             _downloads[idx] = updated;
-            _markDownloadsDirty();
+            _markActiveOnlyDirty();
             await _saveActiveDownloads();
           }
         }
@@ -996,7 +1070,7 @@ class MobileDownloadProvider extends ChangeNotifier
       final service = ytdlpService as YtdlpServiceAndroid;
 
       if (!_currentlyProcessingIds.contains(item.id)) return;
-      final checkIndex = _downloads.indexWhere((d) => d.id == item.id);
+      final checkIndex = _indexOfDownload(item.id);
       if (checkIndex == -1 ||
           _isTerminalStatus(_downloads[checkIndex].status) ||
           _downloads[checkIndex].status == DownloadStatus.paused) {
@@ -1010,14 +1084,14 @@ class MobileDownloadProvider extends ChangeNotifier
             : DownloadStatus.downloadingVideo,
       );
 
-      final statusIndex = _downloads.indexWhere((d) => d.id == item.id);
+      final statusIndex = _indexOfDownload(item.id);
       if (statusIndex != -1 &&
           !_isTerminalStatus(_downloads[statusIndex].status) &&
           _downloads[statusIndex].status != DownloadStatus.paused) {
         _downloads[statusIndex] = _downloads[statusIndex].copyWith(
           statusText: 'Preparing download...',
         );
-        _markDownloadsDirty();
+        _markActiveOnlyDirty();
         notifyListeners();
       }
 
@@ -1097,14 +1171,14 @@ class MobileDownloadProvider extends ChangeNotifier
         // Enqueue succeeded. Status is already downloadingVideo/Audio from
         // earlier in this method; refresh statusText so the UI is honest
         // that work is queued and completion waits on EventChannel.
-        final latestIndex = _downloads.indexWhere((d) => d.id == item.id);
+        final latestIndex = _indexOfDownload(item.id);
         if (latestIndex != -1 &&
             !_isTerminalStatus(_downloads[latestIndex].status) &&
             _downloads[latestIndex].status != DownloadStatus.paused) {
           _downloads[latestIndex] = _downloads[latestIndex].copyWith(
             statusText: 'Download started...',
           );
-          _markDownloadsDirty();
+          _markActiveOnlyDirty();
           notifyListeners();
         }
         // Do NOT call _completeDownload here — that is the EventChannel
@@ -1115,7 +1189,7 @@ class MobileDownloadProvider extends ChangeNotifier
       }
     } catch (e, stackTrace) {
       if (_isDisposed) return;
-      final currentIndex = _downloads.indexWhere((d) => d.id == item.id);
+      final currentIndex = _indexOfDownload(item.id);
       if (currentIndex != -1 &&
           (_isTerminalStatus(_downloads[currentIndex].status) ||
               _downloads[currentIndex].status == DownloadStatus.paused)) {
@@ -1143,7 +1217,7 @@ class MobileDownloadProvider extends ChangeNotifier
     if (processId.isEmpty) return;
 
     final downloadId = _processToDownloadId[processId] ?? processId;
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index == -1) return;
 
     final item = _downloads[index];
@@ -1154,7 +1228,7 @@ class MobileDownloadProvider extends ChangeNotifier
         return;
       }
       _downloads[index] = item.copyWith(statusText: 'Downloading...');
-      _markDownloadsDirty();
+      _markActiveOnlyDirty();
       notifyListeners();
       return;
     }
@@ -1168,8 +1242,9 @@ class MobileDownloadProvider extends ChangeNotifier
       final rawProgress = (event['progress'] as num?)?.toDouble() ?? -1.0;
       final eta = (event['eta'] as num?)?.toInt() ?? item.eta;
       final line = (event['line'] ?? '').toString();
-      final status = _statusFromNativeLine(line, item);
-      var readableStatus = _humanReadableStatus(line, item);
+      final lowerLine = line.toLowerCase();
+      final status = _statusFromNativeLine(lowerLine, item);
+      var readableStatus = _humanReadableStatus(line, lowerLine, item);
       var nextStatus = status;
 
       final nativeProgress = rawProgress >= 0
@@ -1286,7 +1361,7 @@ class MobileDownloadProvider extends ChangeNotifier
         statusText: readableStatus,
       );
       if (_isTerminalStatus(nextStatus)) {
-        _markDownloadsDirty();
+        _markStatusDirty();
       } else {
         _markActiveOnlyDirty();
       }
@@ -1298,23 +1373,32 @@ class MobileDownloadProvider extends ChangeNotifier
       if (controller != null && !controller.isClosed) {
         controller.add(_downloads[index].progress);
       }
-      unawaited(
-        _foregroundService
-            .updateProgress(
-              downloadId: downloadId,
-              progress: _downloads[index].progress,
-              speed: parsedSpeed,
-              statusText: readableStatus,
-            )
-            .catchError((Object e, StackTrace st) {
-              _logger.warning(
-                'Failed to update progress for $downloadId: $e',
-                component: 'MobileDownloadProvider',
-                error: e,
-                stackTrace: st,
-              );
-            }),
-      );
+      // Throttle Dart -> native foreground notification progress IPC to 1 Hz
+      // (unless phase/status changed) to prevent 10-20 Hz Binder IPC spam.
+      final nowFg = DateTime.now();
+      final lastFg = _lastFgNotifyAt[downloadId];
+      if (statusChanged ||
+          lastFg == null ||
+          nowFg.difference(lastFg) >= _fgNotifyThrottle) {
+        _lastFgNotifyAt[downloadId] = nowFg;
+        unawaited(
+          _foregroundService
+              .updateProgress(
+                downloadId: downloadId,
+                progress: _downloads[index].progress,
+                speed: parsedSpeed,
+                statusText: readableStatus,
+              )
+              .catchError((Object e, StackTrace st) {
+                _logger.warning(
+                  'Failed to update progress for $downloadId: $e',
+                  component: 'MobileDownloadProvider',
+                  error: e,
+                  stackTrace: st,
+                );
+              }),
+        );
+      }
       if (statusChanged) {
         // Transitions (started, merging, completed) are meaningful — the UI
         // should react to them on the same frame, not on the next tick.
@@ -1341,12 +1425,12 @@ class MobileDownloadProvider extends ChangeNotifier
           component: 'MobileDownloadProvider',
         );
         // Surface on the item so UI can show a note if desired.
-        final itemIndex = _downloads.indexWhere((d) => d.id == downloadId);
+        final itemIndex = _indexOfDownload(downloadId);
         if (itemIndex != -1 && !_isTerminalStatus(_downloads[itemIndex].status)) {
           _downloads[itemIndex] = _downloads[itemIndex].copyWith(
             statusText: 'Completed (merge skipped)',
           );
-          _markDownloadsDirty();
+          _markActiveOnlyDirty();
         }
       }
       unawaited(
@@ -1402,13 +1486,13 @@ class MobileDownloadProvider extends ChangeNotifier
   }
 
   void _updateDownloadStatus(String downloadId, DownloadStatus status) {
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index != -1) {
       _downloads[index] = _downloads[index].copyWith(
         status: status,
         progress: _downloads[index].progress,
       );
-      _markDownloadsDirty();
+      _markStatusDirty();
       unawaited(_saveActiveDownloads());
       notifyListeners();
     }
@@ -1419,12 +1503,14 @@ class MobileDownloadProvider extends ChangeNotifier
     String? filepath,
   }) async {
     if (_isDisposed) return;
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index != -1 && _isTerminalStatus(_downloads[index].status)) {
       _currentlyProcessingIds.remove(downloadId);
       return;
     }
     _currentlyProcessingIds.remove(downloadId);
+    _lastNativeProgress.remove(downloadId);
+    _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
     _processToDownloadId.remove(downloadId);
@@ -1496,7 +1582,7 @@ class MobileDownloadProvider extends ChangeNotifier
         );
       }
 
-      final writeIndex = _downloads.indexWhere((d) => d.id == downloadId);
+      final writeIndex = _indexOfDownload(downloadId);
       if (writeIndex == -1 ||
           _isTerminalStatus(_downloads[writeIndex].status)) {
         return;
@@ -1512,7 +1598,7 @@ class MobileDownloadProvider extends ChangeNotifier
         completedDate: DateTime.now(),
         statusText: 'Completed',
       );
-      _markDownloadsDirty();
+      _markStatusDirty();
       final completedItem = _downloads[writeIndex];
       await _removeActiveDownload(downloadId);
       await _persistHistoryItem(completedItem);
@@ -1551,13 +1637,14 @@ class MobileDownloadProvider extends ChangeNotifier
 
   Future<void> _failDownload(String downloadId, String error) async {
     if (_isDisposed) return;
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index != -1 && _isTerminalStatus(_downloads[index].status)) {
       _currentlyProcessingIds.remove(downloadId);
       return;
     }
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
     _processToDownloadId.remove(downloadId);
@@ -1574,7 +1661,7 @@ class MobileDownloadProvider extends ChangeNotifier
         statusText: 'Failed',
       );
       _downloads[index] = updatedItem;
-      _markDownloadsDirty();
+      _markStatusDirty();
       await _removeActiveDownload(downloadId);
       await _persistHistoryItem(updatedItem);
       notifyListeners();
@@ -1617,7 +1704,7 @@ class MobileDownloadProvider extends ChangeNotifier
   }
 
   Future<void> cancelDownload(String downloadId) async {
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index != -1 &&
         _downloads[index].status == DownloadStatus.cancelled) {
       return;
@@ -1631,6 +1718,7 @@ class MobileDownloadProvider extends ChangeNotifier
 
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
     _processToDownloadId.remove(processId);
@@ -1642,7 +1730,7 @@ class MobileDownloadProvider extends ChangeNotifier
         completedDate: DateTime.now(),
       );
       _downloads[index] = updatedItem;
-      _markDownloadsDirty();
+      _markStatusDirty();
       await _removeActiveDownload(downloadId);
       await _persistHistoryItem(updatedItem);
       notifyListeners();
@@ -1674,7 +1762,7 @@ class MobileDownloadProvider extends ChangeNotifier
   }
 
   Future<void> pauseDownload(String downloadId) async {
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index == -1) return;
     if (_downloads[index].status == DownloadStatus.paused ||
         _isTerminalStatus(_downloads[index].status)) {
@@ -1696,11 +1784,12 @@ class MobileDownloadProvider extends ChangeNotifier
     );
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
     _processToDownloadId.remove(processId);
     _processToDownloadId.removeWhere((k, v) => v == downloadId);
-    _markDownloadsDirty();
+    _markStatusDirty();
     notifyListeners();
 
     // Pause is implemented as cancel + later re-enqueue. Resume only avoids
@@ -1720,7 +1809,7 @@ class MobileDownloadProvider extends ChangeNotifier
   }
 
   Future<void> resumeDownload(String downloadId) async {
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index == -1) return;
 
     final item = _downloads[index];
@@ -1731,7 +1820,7 @@ class MobileDownloadProvider extends ChangeNotifier
     // below, which otherwise pins progress with max()).
     final hasPartial = await _hasPartialFiles(item.outputPath);
     if (_isDisposed) return;
-    final writeIdx = _downloads.indexWhere((d) => d.id == downloadId);
+    final writeIdx = _indexOfDownload(downloadId);
     if (writeIdx == -1 || _downloads[writeIdx].status != DownloadStatus.paused) {
       return;
     }
@@ -1756,7 +1845,7 @@ class MobileDownloadProvider extends ChangeNotifier
           : 'Resuming...',
       error: null,
     );
-    _markDownloadsDirty();
+    _markStatusDirty();
     await _saveActiveDownloads();
     notifyListeners();
 
@@ -1805,12 +1894,30 @@ class MobileDownloadProvider extends ChangeNotifier
   /// App-cache subfolder used by the native factory for yt-dlp partials
   /// (`--paths temp:<cacheDir>/aerotube_temp`).
   Future<String?> _tempDownloadDirPath() async {
+    if (_cachedTempDirPath != null) return _cachedTempDirPath;
     try {
       final cache = await getApplicationCacheDirectory();
-      return p.join(cache.path, 'aerotube_temp');
+      return _cachedTempDirPath = p.join(cache.path, 'aerotube_temp');
     } catch (_) {
       return null;
     }
+  }
+
+  /// History selections can become stale if an item was retried.
+  /// Never cancel or delete a live download through a history action.
+  Future<void> deleteHistoryItems(Iterable<String> ids) async {
+    final selected = ids.toSet();
+    final keys = {
+      for (final item in historyDownloads)
+        if (selected.contains(item.id)) item.id,
+    };
+    if (keys.isEmpty) return;
+    await _historyBox?.deleteAll(keys);
+    _downloads.removeWhere(
+      (item) => _isTerminalStatus(item.status) && keys.contains(item.id),
+    );
+    _markDownloadsDirty();
+    notifyListeners();
   }
 
   Future<void> removeDownload(String downloadId) async {
@@ -1825,6 +1932,8 @@ class MobileDownloadProvider extends ChangeNotifier
     _downloads.removeWhere((d) => d.id == downloadId);
     _markDownloadsDirty();
     _currentlyProcessingIds.remove(downloadId);
+    _lastNativeProgress.remove(downloadId);
+    _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
     _processToDownloadId.remove(processId);
@@ -1835,7 +1944,7 @@ class MobileDownloadProvider extends ChangeNotifier
   }
 
   Future<void> retryDownload(String downloadId) async {
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index == -1) return;
 
     final oldItem = _downloads[index];
@@ -1850,7 +1959,7 @@ class MobileDownloadProvider extends ChangeNotifier
       completedDate: null,
       statusText: null,
     );
-    _markDownloadsDirty();
+    _markStatusDirty();
     await _removeHistoryItem(downloadId);
     await _saveActiveDownloads();
     notifyListeners();
@@ -1860,6 +1969,30 @@ class MobileDownloadProvider extends ChangeNotifier
 
   Stream<double>? getProgressStream(String downloadId) {
     return _progressControllers[downloadId]?.stream;
+  }
+
+  /// Clears all terminal history (completed, failed, cancelled) in one pass:
+  /// 1 list filter, 1 Hive batch delete, 1 notifyListeners().
+  void clearFinished() {
+    final before = _downloads.length;
+    _downloads.removeWhere((d) => _isTerminalStatus(d.status));
+    if (_downloads.length == before) return;
+    _markDownloadsDirty();
+    final box = _historyBox;
+    if (box != null && box.isOpen) {
+      unawaited(
+        box.clear().catchError((Object e, StackTrace st) {
+          _logger.warning(
+            'Failed to clear finished history: $e',
+            component: 'MobileDownloadProvider',
+            error: e,
+            stackTrace: st,
+          );
+          return 0;
+        }),
+      );
+    }
+    notifyListeners();
   }
 
   void clearCompleted() {
@@ -1950,6 +2083,10 @@ class MobileDownloadProvider extends ChangeNotifier
     }
     _progressControllers.clear();
     _currentlyProcessingIds.clear();
+    _lastNativeProgress.clear();
+    _lastFgNotifyAt.clear();
+    _downloadIndexById.clear();
+    _diskSpaceCache.clear();
 
     unawaited(
       _foregroundService.cancelAll().catchError((Object e, StackTrace st) {
@@ -1985,7 +2122,7 @@ class MobileDownloadProvider extends ChangeNotifier
 
   /// True when a start that is still in flight should not enqueue yt-dlp.
   bool _downloadStartWasAbandoned(String downloadId) {
-    final index = _downloads.indexWhere((d) => d.id == downloadId);
+    final index = _indexOfDownload(downloadId);
     if (index == -1) return true;
     final status = _downloads[index].status;
     return _isTerminalStatus(status) || status == DownloadStatus.paused;
@@ -1996,10 +2133,7 @@ class MobileDownloadProvider extends ChangeNotifier
     final numericSpeed = double.tryParse(trimmed);
     if (numericSpeed != null && numericSpeed > 0) return numericSpeed;
 
-    final speedMatch = RegExp(
-      r'at\s+([0-9]*\.?[0-9]+)\s*([KMG]?i?)B/s',
-      caseSensitive: false,
-    ).firstMatch(line);
+    final speedMatch = _speedBytesRegex.firstMatch(line);
     if (speedMatch == null) return null;
 
     final value = double.tryParse(speedMatch.group(1) ?? '');
@@ -2021,8 +2155,7 @@ class MobileDownloadProvider extends ChangeNotifier
     }
   }
 
-  DownloadStatus _statusFromNativeLine(String line, DownloadItem item) {
-    final lower = line.toLowerCase();
+  DownloadStatus _statusFromNativeLine(String lower, DownloadItem item) {
 
     // Video+audio merge, or audio extract/conversion (all FFmpeg post-process).
     // Audio-only downloads use --extract-audio, which prints [ExtractAudio] /
@@ -2069,8 +2202,7 @@ class MobileDownloadProvider extends ChangeNotifier
     return item.status;
   }
 
-  String _humanReadableStatus(String line, DownloadItem item) {
-    final lower = line.toLowerCase();
+  String _humanReadableStatus(String line, String lower, DownloadItem item) {
     final trimmed = line.trim();
     if (double.tryParse(trimmed) != null) {
       // Bare progress number with no context — keep previous phase wording.
@@ -2116,12 +2248,11 @@ class MobileDownloadProvider extends ChangeNotifier
     }
 
     // Parse actual download progress line: [download]  45.2% of 150.00MiB at  5.00MiB/s ETA 00:30
-    final percentMatch = RegExp(r'(\d+\.?\d*)%').firstMatch(line);
-    final sizeMatch = RegExp(r'of\s+([0-9.]+\s*[KMG]i?B)').firstMatch(line);
-    final speedMatch = RegExp(r'at\s+([0-9.]+\s*[KMG]?i?B/s)').firstMatch(line);
-    final etaMatch = RegExp(r'ETA\s+(\S+)').firstMatch(line);
-
+    final percentMatch = _percentRegex.firstMatch(line);
     if (percentMatch != null) {
+      final sizeMatch = _sizeRegex.firstMatch(line);
+      final speedMatch = _speedTextRegex.firstMatch(line);
+      final etaMatch = _etaRegex.firstMatch(line);
       final percent = percentMatch.group(1);
       final parts = <String>['$percent%'];
       if (sizeMatch != null) parts.add('of ${sizeMatch.group(1)}');
@@ -2233,6 +2364,12 @@ class MobileDownloadProvider extends ChangeNotifier
 
   Future<int?> _getAvailableDiskSpaceMobile(String dirPath) async {
     try {
+      final cached = _diskSpaceCache[dirPath];
+      if (cached != null &&
+          DateTime.now().difference(cached.at) < _diskSpaceCacheTtl) {
+        return cached.bytes;
+      }
+
       const channel = MethodChannel(
         'com.aerotube.youtube_downloader/permissions',
       );
@@ -2240,11 +2377,10 @@ class MobileDownloadProvider extends ChangeNotifier
         final free = await channel
             .invokeMethod<int>('getFreeSpace', {'path': dirPath})
             .timeout(const Duration(seconds: 3));
-        if (free != null && free > 0) return free;
-      } catch (_) {}
-      try {
-        await FileStat.stat(dirPath).timeout(const Duration(seconds: 2));
-        // FileStat doesn't give free space; try df fallback
+        if (free != null && free > 0) {
+          _diskSpaceCache[dirPath] = (bytes: free, at: DateTime.now());
+          return free;
+        }
       } catch (_) {}
       try {
         final dfResult = await Process.run('df', [
@@ -2253,10 +2389,14 @@ class MobileDownloadProvider extends ChangeNotifier
         if (dfResult.exitCode == 0) {
           final lines = dfResult.stdout.toString().split('\n');
           if (lines.length >= 2) {
-            final parts = lines[1].trim().split(RegExp(r'\s+'));
+            final parts = lines[1].trim().split(_whitespaceRegex);
             if (parts.length >= 4) {
               final availK = int.tryParse(parts[3]);
-              if (availK != null) return availK * 1024;
+              if (availK != null) {
+                final bytes = availK * 1024;
+                _diskSpaceCache[dirPath] = (bytes: bytes, at: DateTime.now());
+                return bytes;
+              }
             }
           }
         }

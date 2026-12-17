@@ -9,7 +9,7 @@ class ResponsiveLayout {
 
   /// Get screen type
   static ScreenType getScreenType(BuildContext context) {
-    final width = MediaQuery.of(context).size.width;
+    final width = MediaQuery.sizeOf(context).width;
     if (width < mobileBreakpoint) {
       return ScreenType.mobile;
     } else if (width < tabletBreakpoint) {

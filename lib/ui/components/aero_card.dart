@@ -45,7 +45,7 @@ class AeroCard extends StatefulWidget {
     this.onLongPress,
     this.width,
     this.height,
-    this.clipBehavior = Clip.antiAlias,
+    this.clipBehavior = Clip.none,
   });
 
   @override
@@ -116,15 +116,22 @@ class _AeroCardState extends State<AeroCard> {
       border: effectiveBorder,
     );
 
-    // Static cards avoid AnimatedContainer's AnimationController/tween overhead.
-    if (!widget.hoverable && !widget.selected && !isInteractive) {
-      return Container(
+    // Only hoverable/selected cards need AnimatedContainer's controller/tween;
+    // tap-only cards (e.g. mobile list items) use InkWell's own ripple on a
+    // plain Container, avoiding 1 AnimationController per scrolling list card.
+    if (!widget.hoverable && !widget.selected) {
+      final staticCard = Container(
         width: widget.width,
         height: widget.height,
         margin: widget.margin,
         clipBehavior: widget.clipBehavior,
         decoration: decoration,
         child: content,
+      );
+      if (!isInteractive) return staticCard;
+      return MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: staticCard,
       );
     }
 

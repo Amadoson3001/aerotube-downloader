@@ -13,11 +13,26 @@ class NotificationService {
   /// `NotificationService()` only to assign the instance field never did.
   static bool systemNotificationsEnabled = true;
 
-  Future<void> init() async {
-    await localNotifier.setup(
-      appName: 'AeroTube',
-      // shortcutPolicy: ShortcutPolicy.requireCreate,
-    );
+  bool _isInitialized = false;
+  Future<void>? _initFuture;
+
+  Future<void> init() {
+    if (_isInitialized) return Future<void>.value();
+    return _initFuture ??= localNotifier
+        .setup(
+          appName: 'AeroTube',
+          // shortcutPolicy: ShortcutPolicy.requireCreate,
+        )
+        .then((_) {
+          _isInitialized = true;
+        })
+        .catchError((Object e) {
+          _initFuture = null;
+          LoggingService().warning(
+            'localNotifier.setup failed: $e',
+            component: 'NotificationService',
+          );
+        });
   }
 
   Future<void> show({
@@ -32,23 +47,28 @@ class NotificationService {
   }) async {
     // 1. Show System Notification (only when the user has it enabled)
     if (alsoSystemNotification && systemNotificationsEnabled) {
-      final notification = LocalNotification(
-        title: title,
-        body: body,
-      );
-
-      notification.onClick = () {
-        onTap?.call();
-      };
-
-      notification.onShow = () {
-        LoggingService().debug(
-          'Notification shown: $title',
-          component: 'NotificationService',
+      if (!_isInitialized) {
+        await init();
+      }
+      if (_isInitialized) {
+        final notification = LocalNotification(
+          title: title,
+          body: body,
         );
-      };
 
-      notification.show();
+        notification.onClick = () {
+          onTap?.call();
+        };
+
+        notification.onShow = () {
+          LoggingService().debug(
+            'Notification shown: $title',
+            component: 'NotificationService',
+          );
+        };
+
+        notification.show();
+      }
     }
 
     // 2. Show In-App SnackBar

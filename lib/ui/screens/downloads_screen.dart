@@ -1,6 +1,5 @@
 import 'package:material_symbols_icons/symbols.dart';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/theme/app_motion.dart';
@@ -25,6 +24,7 @@ import '../components/aero_text_field.dart';
 import '../components/empty_state.dart';
 import '../components/section_header.dart';
 import '../widgets/download_item_card.dart';
+import '../widgets/downloads/active_downloads_tab.dart';
 import '../widgets/error_details_dialog.dart';
 
 enum HistoryFilter {
@@ -67,7 +67,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             (p) => p.activeDownloadsCount,
           )
         : context.select<DownloadProvider, int>(
-            (p) => p.activeDownloads.length,
+            (p) => p.activeCount,
           );
 
     final historyCount = PlatformUtils.isMobile
@@ -296,9 +296,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     );
                     if (confirmed != true || !context.mounted) return;
                     if (PlatformUtils.isMobile) {
-                      context.read<MobileDownloadProvider>().clearCompleted();
-                      context.read<MobileDownloadProvider>().clearFailed();
-                      context.read<MobileDownloadProvider>().clearCancelled();
+                      context.read<MobileDownloadProvider>().clearFinished();
                     } else {
                       await context.read<DownloadProvider>().clearCompleted();
                     }
@@ -463,107 +461,16 @@ class _ActiveDownloadsView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Widget listBody = PlatformUtils.isMobile
-        ? Selector<MobileDownloadProvider, List<String>>(
-            selector: (_, p) =>
-                p.activeDownloads.map((d) => d.id).toList(growable: false),
-            shouldRebuild: (prev, next) => !listEquals(prev, next),
-            builder: (context, ids, _) => _buildList(context, ids),
-          )
-        : Selector<DownloadProvider, List<String>>(
-            selector: (_, p) =>
-                p.activeDownloads.map((d) => d.id).toList(growable: false),
-            shouldRebuild: (prev, next) => !listEquals(prev, next),
-            builder: (context, ids, _) => _buildList(context, ids),
-          );
-
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 1160),
-        child: Column(
+        child: const Column(
           children: [
-            const _OemBatteryGuidanceBanner(),
-            Expanded(child: listBody),
+            _OemBatteryGuidanceBanner(),
+            Expanded(child: ActiveDownloadsTab()),
           ],
         ),
       ),
-    );
-  }
-
-  Widget _buildList(BuildContext context, List<String> ids) {
-    if (ids.isEmpty) {
-      return EmptyState(
-        icon: Symbols.download_rounded,
-        title: 'No active downloads',
-        description:
-            'Add a video URL on Home and your transfer progress will appear here.',
-        actionLabel: 'Go to Home',
-        onAction: () => context.read<NavigationProvider>().switchToHome(),
-      );
-    }
-    return ListView.builder(
-      scrollCacheExtent: const ScrollCacheExtent.pixels(400),
-      padding: const EdgeInsets.symmetric(
-        horizontal: AeroSpace.lg,
-        vertical: AeroSpace.sm,
-      ),
-      itemCount: ids.length,
-      itemBuilder: (context, index) {
-        final id = ids[index];
-        return _ActiveDownloadCardSlot(key: ValueKey(id), downloadId: id);
-      },
-    );
-  }
-}
-
-/// Subscribes only to a single download [downloadId] so progress ticks on one
-/// download never rebuild sibling download cards.
-class _ActiveDownloadCardSlot extends StatelessWidget {
-  final String downloadId;
-  const _ActiveDownloadCardSlot({super.key, required this.downloadId});
-
-  @override
-  Widget build(BuildContext context) {
-    final DownloadItem? item = PlatformUtils.isMobile
-        ? context.select<MobileDownloadProvider, DownloadItem?>(
-            (p) => p.activeDownloads.where((d) => d.id == downloadId).firstOrNull,
-          )
-        : context.select<DownloadProvider, DownloadItem?>(
-            (p) => p.activeDownloads.where((d) => d.id == downloadId).firstOrNull,
-          );
-
-    if (item == null) return const SizedBox.shrink();
-
-    return DownloadItemCard(
-      item: item,
-      onCancel: () {
-        if (PlatformUtils.isMobile) {
-          context.read<MobileDownloadProvider>().cancelDownload(item.id);
-        } else {
-          context.read<DownloadProvider>().cancelDownload(item.id);
-        }
-      },
-      onPause: () {
-        if (PlatformUtils.isMobile) {
-          context.read<MobileDownloadProvider>().pauseDownload(item.id);
-        } else {
-          context.read<DownloadProvider>().pauseDownload(item.id);
-        }
-      },
-      onResume: () {
-        if (PlatformUtils.isMobile) {
-          context.read<MobileDownloadProvider>().resumeDownload(item.id);
-        } else {
-          context.read<DownloadProvider>().resumeDownload(item.id);
-        }
-      },
-      onRetry: () {
-        if (PlatformUtils.isMobile) {
-          context.read<MobileDownloadProvider>().retryDownload(item.id);
-        } else {
-          context.read<DownloadProvider>().retryDownload(item.id);
-        }
-      },
     );
   }
 }
@@ -584,10 +491,60 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
   HistoryFilter _selectedFilter = HistoryFilter.all;
   final Set<String> _selectedIds = <String>{};
 
+  // Memoized filtering + date grouping so toggling checkboxes never re-filters
+  // and re-groups 200+ history entries on every tap.
+  List<DownloadItem>? _memoRaw;
+  String? _memoQuery;
+  HistoryFilter? _memoFilter;
+  int? _memoDayKey;
+  List<DownloadItem> _memoFiltered = const [];
+  List<Object> _memoFlatEntries = const [];
+
   @override
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _ensureHistoryMemoized(List<DownloadItem> rawDownloads) {
+    final now = DateTime.now();
+    final dayKey = now.year * 10000 + now.month * 100 + now.day;
+    if (identical(_memoRaw, rawDownloads) &&
+        _memoQuery == _searchQuery &&
+        _memoFilter == _selectedFilter &&
+        _memoDayKey == dayKey) {
+      return;
+    }
+    _memoRaw = rawDownloads;
+    _memoQuery = _searchQuery;
+    _memoFilter = _selectedFilter;
+    _memoDayKey = dayKey;
+
+    final filtered = _applyFilters(rawDownloads);
+    _memoFiltered = filtered;
+
+    final todayStart = DateTime(now.year, now.month, now.day);
+    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
+    final weekStart = todayStart.subtract(const Duration(days: 7));
+    final Map<HistoryDateGroup, List<DownloadItem>> grouped = {};
+    for (final item in filtered) {
+      final group = _getGroupForDate(
+        item.completedDate,
+        todayStart,
+        yesterdayStart,
+        weekStart,
+      );
+      grouped.putIfAbsent(group, () => []).add(item);
+    }
+    final flat = <Object>[];
+    for (final group in HistoryDateGroup.values) {
+      final items = grouped[group];
+      if (items != null && items.isNotEmpty) {
+        flat.add(group);
+        flat.addAll(items);
+      }
+    }
+    _memoFlatEntries = flat;
   }
 
   HistoryDateGroup _getGroupForDate(
@@ -611,10 +568,10 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
   }
 
   List<DownloadItem> _applyFilters(List<DownloadItem> downloads) {
+    final query = _searchQuery.isNotEmpty ? _searchQuery.toLowerCase() : null;
     return downloads.where((item) {
-      // 1. Text filter
-      if (_searchQuery.isNotEmpty) {
-        final query = _searchQuery.toLowerCase();
+      // 1. Text filter (query lowercased once outside loop)
+      if (query != null) {
         final matchesTitle = item.title.toLowerCase().contains(query);
         final matchesUrl = item.url.toLowerCase().contains(query);
         if (!matchesTitle && !matchesUrl) return false;
@@ -668,12 +625,23 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
       ),
     );
     if (confirmed != true || !context.mounted) return;
-    if (PlatformUtils.isMobile) {
-      context.read<MobileDownloadProvider>().removeDownload(item.id);
-    } else {
-      context.read<DownloadProvider>().deleteFromHistory(item.id);
+    await _removeHistory(context, [item.id]);
+  }
+
+  Future<void> _removeHistory(BuildContext context, List<String> ids) async {
+    try {
+      if (PlatformUtils.isMobile) {
+        await context.read<MobileDownloadProvider>().deleteHistoryItems(ids);
+      } else {
+        await context.read<DownloadProvider>().deleteHistoryItems(ids);
+      }
+      if (mounted) setState(() => _selectedIds.removeAll(ids));
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not remove history. Try again.')),
+      );
     }
-    _selectedIds.remove(item.id);
   }
 
   Future<void> _handleDeleteSelected(BuildContext context) async {
@@ -706,19 +674,7 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
     );
     if (confirmed != true || !context.mounted) return;
 
-    final ids = _selectedIds.toList();
-    if (PlatformUtils.isMobile) {
-      final provider = context.read<MobileDownloadProvider>();
-      for (final id in ids) {
-        provider.removeDownload(id);
-      }
-    } else {
-      final provider = context.read<DownloadProvider>();
-      for (final id in ids) {
-        provider.deleteFromHistory(id);
-      }
-    }
-    setState(() => _selectedIds.clear());
+    await _removeHistory(context, _selectedIds.toList());
   }
 
   @override
@@ -733,23 +689,9 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
             (p) => p.historyDownloads,
           );
 
-    final filteredDownloads = _applyFilters(rawDownloads);
-
-    // Grouping by date (compute date boundaries once outside the loop)
-    final now = DateTime.now();
-    final todayStart = DateTime(now.year, now.month, now.day);
-    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
-    final weekStart = todayStart.subtract(const Duration(days: 7));
-    final Map<HistoryDateGroup, List<DownloadItem>> grouped = {};
-    for (final item in filteredDownloads) {
-      final group = _getGroupForDate(
-        item.completedDate,
-        todayStart,
-        yesterdayStart,
-        weekStart,
-      );
-      grouped.putIfAbsent(group, () => []).add(item);
-    }
+    _ensureHistoryMemoized(rawDownloads);
+    final filteredDownloads = _memoFiltered;
+    final flatEntries = _memoFlatEntries;
 
     final hasActiveSelection = _selectedIds.isNotEmpty;
     final showCheckboxes = PlatformUtils.isWindows || hasActiveSelection;
@@ -900,62 +842,49 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
                       title: 'No matching downloads',
                       description: 'Try adjusting your search or filters',
                     )
-                  : Builder(
-                      builder: (context) {
-                        final flatEntries = <Object>[];
-                        for (final group in HistoryDateGroup.values) {
-                          final items = grouped[group];
-                          if (items != null && items.isNotEmpty) {
-                            flatEntries.add(group);
-                            flatEntries.addAll(items);
-                          }
+                  : ListView.builder(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: AeroSpace.lg,
+                        vertical: AeroSpace.xs,
+                      ),
+                      itemCount: flatEntries.length,
+                      itemBuilder: (context, index) {
+                        final entry = flatEntries[index];
+                        if (entry is HistoryDateGroup) {
+                          return SectionHeader(title: entry.title);
                         }
-                        return ListView.builder(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: AeroSpace.lg,
-                            vertical: AeroSpace.xs,
-                          ),
-                          itemCount: flatEntries.length,
-                          itemBuilder: (context, index) {
-                            final entry = flatEntries[index];
-                            if (entry is HistoryDateGroup) {
-                              return SectionHeader(title: entry.title);
-                            }
-                            final item = entry as DownloadItem;
-                            return DownloadItemCard(
-                              key: ValueKey(item.id),
-                              item: item,
-                              isHistory: true,
-                              showCheckbox: showCheckboxes,
-                              isSelected: _selectedIds.contains(item.id),
-                              onSelectChanged: (checked) {
-                                setState(() {
-                                  if (checked == true) {
-                                    _selectedIds.add(item.id);
-                                  } else {
-                                    _selectedIds.remove(item.id);
-                                  }
-                                });
-                              },
-                              onDelete: () =>
-                                  _handleDeleteSingle(context, item),
-                              onRetry:
-                                  (item.status == DownloadStatus.failed ||
-                                      item.status == DownloadStatus.cancelled)
-                                  ? () {
-                                      if (PlatformUtils.isMobile) {
-                                        context
-                                            .read<MobileDownloadProvider>()
-                                            .retryDownload(item.id);
-                                      } else {
-                                        context
-                                            .read<DownloadProvider>()
-                                            .retryDownload(item.id);
-                                      }
-                                    }
-                                  : null,
-                            );
+                        final item = entry as DownloadItem;
+                        return DownloadItemCard(
+                          key: ValueKey(item.id),
+                          item: item,
+                          isHistory: true,
+                          showCheckbox: showCheckboxes,
+                          isSelected: _selectedIds.contains(item.id),
+                          onSelectChanged: (checked) {
+                            setState(() {
+                              if (checked == true) {
+                                _selectedIds.add(item.id);
+                              } else {
+                                _selectedIds.remove(item.id);
+                              }
+                            });
                           },
+                          onDelete: () => _handleDeleteSingle(context, item),
+                          onRetry:
+                              (item.status == DownloadStatus.failed ||
+                                  item.status == DownloadStatus.cancelled)
+                              ? () {
+                                  if (PlatformUtils.isMobile) {
+                                    context
+                                        .read<MobileDownloadProvider>()
+                                        .retryDownload(item.id);
+                                  } else {
+                                    context
+                                        .read<DownloadProvider>()
+                                        .retryDownload(item.id);
+                                  }
+                                }
+                              : null,
                         );
                       },
                     ),
@@ -986,15 +915,23 @@ class _OemBatteryGuidanceBannerState extends State<_OemBatteryGuidanceBanner> {
     if (_dismissed) return const SizedBox.shrink();
     if (!PlatformUtils.isAndroid) return const SizedBox.shrink();
 
-    final settings = context.watch<PlatformSettingsProvider?>();
-    if (settings == null) return const SizedBox.shrink();
-
-    final showBanner =
-        settings.isAggressiveOem && !settings.isBatteryOptimizationIgnored;
-    if (!showBanner) return const SizedBox.shrink();
+    final bannerData = context
+        .select<
+          PlatformSettingsProvider?,
+          ({bool show, String? manufacturer})
+        >(
+          (s) => s == null
+              ? (show: false, manufacturer: null)
+              : (
+                  show: s.isAggressiveOem && !s.isBatteryOptimizationIgnored,
+                  manufacturer: s.deviceManufacturer,
+                ),
+        );
+    if (!bannerData.show) return const SizedBox.shrink();
 
     final aero = context.aero;
-    final rawManufacturer = settings.deviceManufacturer ?? 'device';
+    final rawManufacturer = bannerData.manufacturer ?? 'device';
+    final settings = context.read<PlatformSettingsProvider>();
     final manufacturer = rawManufacturer.isNotEmpty
         ? '${rawManufacturer[0].toUpperCase()}${rawManufacturer.substring(1)}'
         : 'Device';

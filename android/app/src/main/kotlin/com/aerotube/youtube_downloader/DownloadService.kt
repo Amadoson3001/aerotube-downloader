@@ -197,6 +197,11 @@ class DownloadService : Service() {
         userAgent: String?,
         title: String
     ) {
+        val existing = activeDownloads[downloadId]
+        if (existing != null && title == "Downloading..." && existing.title != "Downloading...") {
+            // Preserve the real title already registered by Dart before native enqueue.
+            return
+        }
         activeDownloads[downloadId] = DownloadTask(downloadId, url, outputPath, format, cookiesPath, userAgent, title)
         updateNotification()
     }
@@ -368,11 +373,16 @@ class DownloadService : Service() {
         }
         mainHandler.removeCallbacks(idleStopRunnable)
 
-        val totalProgress = activeDownloads.values.map { it.progress }.average().toFloat()
         val activeCount = activeDownloads.size
-        val contentText = if (activeCount == 1) {
-            val task = activeDownloads.values.first()
-            "${task.statusText} • ${(task.progress * 100).toInt()}%"
+        var progressSum = 0.0f
+        var firstTask: DownloadTask? = null
+        for (task in activeDownloads.values) {
+            if (firstTask == null) firstTask = task
+            progressSum += task.progress
+        }
+        val totalProgress = if (activeCount > 0) progressSum / activeCount else 0f
+        val contentText = if (activeCount == 1 && firstTask != null) {
+            "${firstTask.statusText} • ${(firstTask.progress * 100).toInt()}%"
         } else {
             "$activeCount downloads active"
         }

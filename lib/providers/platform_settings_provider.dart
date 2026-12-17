@@ -207,13 +207,55 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> init() async {
-    await _settingsService.init();
+    final alreadyLoaded = _settingsService.prefs != null;
+    if (!alreadyLoaded) {
+      await _settingsService.init();
+    }
 
-    // Set or migrate the default output path.
+    // Apply all persisted settings synchronously so frame 1 has exact paths,
+    // cookies, and notification flags without waiting on disk/channel probes.
+    _applySettingsToServicesSync();
+    _isInitialized = true;
+    if (!alreadyLoaded) {
+      notifyListeners();
+    }
+
+    // Defer filesystem / Android storage checks and background tool probes
+    // until after first paint so cold start isn't contended by disk I/O,
+    // subprocess launches, or Android platform channels.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_isDisposed) return;
+      unawaited(_runPostFrameStartupChecks());
+    });
+  }
+
+  void _applySettingsToServicesSync() {
+    if (settings.ytdlpPath != null) {
+      _ytdlpService.ytdlpPath = settings.ytdlpPath!;
+    }
+    if (settings.ffmpegPath != null) {
+      _ffmpegService.ffmpegPath = settings.ffmpegPath!;
+      _ytdlpService.ffmpegPath = settings.ffmpegPath!;
+    }
+    if (settings.cookiePath != null) {
+      _ytdlpService.cookiePath = settings.cookiePath;
+    }
+    if (settings.cookieBrowser != null) {
+      _ytdlpService.cookieBrowser = settings.cookieBrowser;
+    }
+    _ytdlpService.enableCookies = settings.enableCookies;
+    try {
+      NotificationService.systemNotificationsEnabled =
+          settings.enableNotifications;
+    } catch (_) {}
+  }
+
+  Future<void> _ensureOutputPathReadySilent() async {
     final currentOutputPath = settings.outputPath;
     if (currentOutputPath == null ||
         currentOutputPath.isEmpty ||
-        _shouldMigrateAndroidOutputPath(currentOutputPath)) {      final defaultPath = await getDefaultOutputPath();
+        _shouldMigrateAndroidOutputPath(currentOutputPath)) {
+      final defaultPath = await getDefaultOutputPath();
       if (currentOutputPath != null &&
           currentOutputPath.isNotEmpty &&
           _shouldMigrateAndroidOutputPath(currentOutputPath) &&
@@ -268,46 +310,114 @@ class PlatformSettingsProvider extends ChangeNotifier {
         }
       } catch (_) {}
     }
+  }
 
-    // Update services with saved paths
-    if (settings.ytdlpPath != null) {
-      _ytdlpService.ytdlpPath = settings.ytdlpPath!;
-    }
-    if (settings.ffmpegPath != null) {
-      _ffmpegService.ffmpegPath = settings.ffmpegPath!;
-      _ytdlpService.ffmpegPath = settings.ffmpegPath!;
-    }
+  Future<void> _runPostFrameStartupChecks() async {
     if (settings.cookiePath != null) {
-      _ytdlpService.cookiePath = settings.cookiePath;
-      _updateCookieFileMetadata(settings.cookiePath!);
+      unawaited(_updateCookieFileMetadataAsync(settings.cookiePath!));
     }
-    if (settings.cookieBrowser != null) {
-      _ytdlpService.cookieBrowser = settings.cookieBrowser;
-    }
-    _ytdlpService.enableCookies = settings.enableCookies;
-    // Sync notification toggle with the service on boot.
-    try {
-      NotificationService.systemNotificationsEnabled =
-          settings.enableNotifications;
-    } catch (_) {}
+    // Run independent startup probes concurrently and coalesce notifications.
+    await Future.wait([
+      _ensureOutputPathReadySilent(),
+      _initializeAndProbeToolsSilent(),
+      _refreshBatteryOptimizationSilent(),
+      _fetchDeviceManufacturerSilent(),
+      _checkYouTubeLoginSilent(),
+    ]);
 
-    _isInitialized = true;
+    if (_isFfmpegAvailable && settings.ffmpegPath == null) {
+      _ytdlpService.ffmpegPath = _ffmpegService.ffmpegPath;
+    }
     notifyListeners();
+  }
 
-    // Warm tools and fetch availability after first paint instead of blocking init.
-    Future.microtask(() async {
-      await _initializeToolsAsync();
-      await checkToolsAvailability();
-      await refreshBatteryOptimizationStatus();
-      await getDeviceManufacturer();
+  Future<void> _initializeAndProbeToolsSilent() async {
+    await _initializeToolsAsync();
+    final ytdlpAvail = await _ytdlpService.isAvailable();
+    _isYtdlpAvailable = ytdlpAvail;
+    _isFfmpegAvailable = _ffmpegService.isAvailable;
 
-      if (_isFfmpegAvailable && settings.ffmpegPath == null) {
-        _ytdlpService.ffmpegPath = _ffmpegService.ffmpegPath;
+    final versions = await Future.wait<String?>([
+      _isYtdlpAvailable ? _ytdlpService.getVersion() : Future.value(null),
+      _isFfmpegAvailable ? _ffmpegService.getVersion() : Future.value(null),
+    ]);
+    _ytdlpVersion = versions[0];
+    _ffmpegVersion = versions[1];
+    _hasCheckedTools = true;
+  }
+
+  Future<void> _refreshBatteryOptimizationSilent() async {
+    if (!PlatformUtils.isAndroid) {
+      _isBatteryOptimizationIgnored = true;
+      return;
+    }
+    try {
+      final ignored = await _permissionsChannel
+          .invokeMethod<bool>('isIgnoringBatteryOptimizations');
+      _isBatteryOptimizationIgnored = ignored ?? false;
+    } catch (_) {
+      _isBatteryOptimizationIgnored = false;
+    }
+  }
+
+  Future<void> _fetchDeviceManufacturerSilent() async {
+    if (!PlatformUtils.isAndroid || _deviceManufacturer != null) return;
+    try {
+      _deviceManufacturer = await _permissionsChannel
+          .invokeMethod<String>('getDeviceManufacturer');
+    } catch (_) {}
+  }
+
+  Future<bool> _checkYouTubeLoginSilent() async {
+    await _cookieService.init();
+    final prevLoggedIn = _isYouTubeLoggedIn;
+    final prevLoginTime = _youTubeLoginTime;
+    final loginResults = await Future.wait<dynamic>([
+      _cookieService.isLoggedIn,
+      _cookieService.lastLoginTime,
+    ]);
+    _isYouTubeLoggedIn = loginResults[0] as bool;
+    _youTubeLoginTime = loginResults[1] as DateTime?;
+
+    if (_isYouTubeLoggedIn) {
+      final extraResults = await Future.wait<String?>([
+        _cookieService.userAgent,
+        _cookieService.webViewPath,
+      ]);
+      final userAgent = extraResults[0];
+      final webViewPath = extraResults[1];
+      if (!PlatformUtils.isAndroid && webViewPath != null) {
+        final hasWebViewCookies = await _hasRealWebViewCookies(webViewPath);
+        final hasUserCookieSource =
+            settings.cookiePath != null ||
+            (settings.cookieBrowser != null &&
+                settings.cookieBrowser != 'none');
+        if (hasUserCookieSource) {
+          LoggingService().info(
+            'WebView login signal present; keeping explicit cookie file/browser preference',
+            component: 'PlatformSettingsProvider',
+          );
+        } else if (hasWebViewCookies) {
+          _ytdlpService.webViewPath = webViewPath;
+          _ytdlpService.userAgent = userAgent;
+          _ytdlpService.cookiePath = null;
+          _ytdlpService.cookieBrowser = null;
+          LoggingService().info(
+            'YouTube WebView login detected',
+            component: 'PlatformSettingsProvider',
+          );
+        } else {
+          LoggingService().warning(
+            'WebView login uncertain (no cookies under $webViewPath); leaving cookie settings unchanged',
+            component: 'PlatformSettingsProvider',
+          );
+        }
+      } else {
+        _ytdlpService.userAgent = userAgent;
       }
-    });
-
-    // Check YouTube login status in background (don't block cold boot)
-    Future.microtask(_checkYouTubeLoginAsync);
+    }
+    return prevLoggedIn != _isYouTubeLoggedIn ||
+        prevLoginTime != _youTubeLoginTime;
   }
 
   bool _shouldMigrateAndroidOutputPath(String path) {
@@ -348,70 +458,16 @@ class PlatformSettingsProvider extends ChangeNotifier {
 
   /// Check if user is logged into YouTube via WebView cookies
   Future<void> checkYouTubeLoginStatus() async {
-    _isYouTubeLoggedIn = await _cookieService.isLoggedIn;
-    _youTubeLoginTime = await _cookieService.lastLoginTime;
-
-    // If logged in via WebView, configure ytdlp to use the WebView profile directly
-    if (_isYouTubeLoggedIn) {
-      final userAgent = await _cookieService.userAgent;
-      final webViewPath = await _cookieService.webViewPath;
-      if (!PlatformUtils.isAndroid && webViewPath != null) {
-        final hasWebViewCookies = await _hasRealWebViewCookies(webViewPath);
-        final hasUserCookieSource =
-            settings.cookiePath != null ||
-            (settings.cookieBrowser != null &&
-                settings.cookieBrowser != 'none');
-        if (hasUserCookieSource) {
-          // H6: never wipe the user's explicit cookie file/browser preference
-          // based on a residual WebView profile directory. yt-dlp prioritizes
-          // webViewPath, so also leave it unset.
-          LoggingService().info(
-            'WebView login signal present; keeping explicit cookie file/browser preference',
-            component: 'PlatformSettingsProvider',
-          );
-        } else if (hasWebViewCookies) {
-          _ytdlpService.webViewPath = webViewPath;
-          _ytdlpService.userAgent = userAgent;
-          _ytdlpService.cookiePath = null;
-          _ytdlpService.cookieBrowser = null;
-          LoggingService().info(
-            'YouTube WebView login detected',
-            component: 'PlatformSettingsProvider',
-          );
-          LoggingService().debug(
-            'WebView profile path: $webViewPath',
-            component: 'PlatformSettingsProvider',
-          );
-          LoggingService().debug(
-            'yt-dlp will use: --cookies-from-browser edge:$webViewPath',
-            component: 'PlatformSettingsProvider',
-          );
-        } else {
-          LoggingService().warning(
-            'WebView login uncertain (no cookies under $webViewPath); leaving cookie settings unchanged',
-            component: 'PlatformSettingsProvider',
-          );
-        }
-      } else {
-        _ytdlpService.userAgent = userAgent;
-        LoggingService().info(
-          'Android: Set user agent from WebView for yt-dlp',
-          component: 'PlatformSettingsProvider',
-        );
-      }
+    final changed = await _checkYouTubeLoginSilent();
+    if (changed) {
+      notifyListeners();
     }
-
-    notifyListeners();
-  }
-
-  /// Check YouTube login in background without blocking
-  Future<void> _checkYouTubeLoginAsync() async {
-    await checkYouTubeLoginStatus();
   }
 
   /// Called after successful YouTube login
   Future<void> onYouTubeLoginComplete() async {
-    await checkYouTubeLoginStatus();
+    await _checkYouTubeLoginSilent();
+    notifyListeners();
   }
 
   /// Logout from YouTube (clear saved cookies)
@@ -428,7 +484,6 @@ class PlatformSettingsProvider extends ChangeNotifier {
     await _cookieService.clearCookies();
     _isYouTubeLoggedIn = false;
     _youTubeLoginTime = null;
-    await setYoutubeProfileImageUrl(null);
 
     // Delete the WebView-exported Netscape cookies.txt (and any other
     // captured cookie path) if it is still on disk. clearCookies() on the
@@ -458,10 +513,13 @@ class PlatformSettingsProvider extends ChangeNotifier {
     _ytdlpService.webViewPath = null;
     _ytdlpService.userAgent = null;
     _ytdlpService.enableCookies = false;
-    await _settingsService.setCookiePath(null);
-    await setEnableCookies(false);
     _cookieFileLastModified = null;
     _cookieFileName = null;
+    await Future.wait([
+      _settingsService.setYoutubeProfileImageUrl(null),
+      _settingsService.setCookiePath(null),
+      _settingsService.setEnableCookies(false),
+    ]);
 
     notifyListeners();
   }
@@ -470,12 +528,12 @@ class PlatformSettingsProvider extends ChangeNotifier {
     _isYtdlpAvailable = await _ytdlpService.isAvailable();
     _isFfmpegAvailable = _ffmpegService.isAvailable;
 
-    if (_isYtdlpAvailable) {
-      _ytdlpVersion = await _ytdlpService.getVersion();
-    }
-    if (_isFfmpegAvailable) {
-      _ffmpegVersion = await _ffmpegService.getVersion();
-    }
+    final versions = await Future.wait<String?>([
+      _isYtdlpAvailable ? _ytdlpService.getVersion() : Future.value(null),
+      _isFfmpegAvailable ? _ffmpegService.getVersion() : Future.value(null),
+    ]);
+    _ytdlpVersion = versions[0];
+    _ffmpegVersion = versions[1];
 
     _hasCheckedTools = true;
     notifyListeners();
@@ -484,8 +542,10 @@ class PlatformSettingsProvider extends ChangeNotifier {
   /// Initialize tools in background without blocking
   Future<void> _initializeToolsAsync() async {
     try {
-      await _ytdlpService.initialize();
-      await _ffmpegService.initialize();
+      await Future.wait([
+        _ytdlpService.initialize(),
+        _ffmpegService.initialize(),
+      ]);
     } catch (e, stackTrace) {
       LoggingService().warning(
         'Background tool initialization encountered an issue: $e',
@@ -497,6 +557,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setThemeMode(ThemeMode mode) {
+    if (settings.themeMode == mode) return Future.value();
     final prev = settings.themeMode;
     return _runOrderedPersist(
       fieldKey: 'themeMode',
@@ -507,6 +568,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setAmoledDark(bool value) {
+    if (settings.amoledDark == value) return Future.value();
     final prev = settings.amoledDark;
     return _runOrderedPersist(
       fieldKey: 'amoledDark',
@@ -536,6 +598,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setOutputPath(String path) async {
+    if (settings.outputPath == path) return;
     await _settingsService.setOutputPath(path);
     notifyListeners();
   }
@@ -547,7 +610,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
       // H5: an explicit cookies file wins over any browser preference.
       await _settingsService.setCookieBrowser(null);
       _ytdlpService.cookieBrowser = null;
-      _updateCookieFileMetadata(path);
+      await _updateCookieFileMetadataAsync(path);
     } else {
       _cookieFileLastModified = null;
       _cookieFileName = null;
@@ -555,12 +618,12 @@ class PlatformSettingsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _updateCookieFileMetadata(String path) {
+  Future<void> _updateCookieFileMetadataAsync(String path) async {
     try {
-      final file = File(path);
-      if (file.existsSync()) {
-        _cookieFileLastModified = file.lastModifiedSync();
-        _cookieFileName = file.path.split(Platform.pathSeparator).last;
+      final stat = await FileStat.stat(path);
+      if (stat.type != FileSystemEntityType.notFound) {
+        _cookieFileLastModified = stat.modified;
+        _cookieFileName = p.basename(path);
       }
     } catch (e) {
       LoggingService().error(
@@ -590,6 +653,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setDefaultQuality(String quality) {
+    if (settings.defaultQuality == quality) return Future.value();
     final prev = settings.defaultQuality;
     return _runOrderedPersist(
       fieldKey: 'defaultQuality',
@@ -601,6 +665,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setEmbedThumbnail(bool value) {
+    if (settings.embedThumbnail == value) return Future.value();
     final prev = settings.embedThumbnail;
     return _runOrderedPersist(
       fieldKey: 'embedThumbnail',
@@ -612,6 +677,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setEmbedMetadata(bool value) {
+    if (settings.embedMetadata == value) return Future.value();
     final prev = settings.embedMetadata;
     return _runOrderedPersist(
       fieldKey: 'embedMetadata',
@@ -623,6 +689,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setEnableCookies(bool value) {
+    if (settings.enableCookies == value) return Future.value();
     final prev = settings.enableCookies;
     return _runOrderedPersist(
       fieldKey: 'enableCookies',
@@ -800,6 +867,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setAutoMergeStreams(bool value) {
+    if (settings.autoMergeStreams == value) return Future.value();
     final prev = settings.autoMergeStreams;
     return _runOrderedPersist(
       fieldKey: 'autoMergeStreams',
@@ -811,6 +879,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setDefaultSubtitleLanguage(String languageCode) {
+    if (settings.defaultSubtitleLanguage == languageCode) return Future.value();
     final prev = settings.defaultSubtitleLanguage;
     return _runOrderedPersist(
       fieldKey: 'defaultSubtitleLanguage',
@@ -824,12 +893,14 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setAccentColor(Color? color) {
+    final nextVal = color?.toARGB32();
+    if (settings.accentColorValue == nextVal) return Future.value();
     final prev = settings.accentColorValue;
     return _runOrderedPersist(
       fieldKey: 'accentColorValue',
-      optimistic: settings.copyWith(accentColorValue: color?.toARGB32()),
+      optimistic: settings.copyWith(accentColorValue: nextVal),
       persist: () => _settingsService.setAccentColor(
-        color?.toARGB32(),
+        nextVal,
         updateInMemory: false,
       ),
       rollbackField: (c) => c.copyWith(accentColorValue: prev),
@@ -837,6 +908,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setEnableAnimations(bool value) {
+    if (settings.enableAnimations == value) return Future.value();
     final prev = settings.enableAnimations;
     return _runOrderedPersist(
       fieldKey: 'enableAnimations',
@@ -848,6 +920,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setEnableNotifications(bool value) {
+    if (settings.enableNotifications == value) return Future.value();
     final prev = settings.enableNotifications;
     return _runOrderedPersist(
       fieldKey: 'enableNotifications',
@@ -871,6 +944,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setAutoCheckUpdates(bool value) {
+    if (settings.autoCheckUpdates == value) return Future.value();
     final prev = settings.autoCheckUpdates;
     return _runOrderedPersist(
       fieldKey: 'autoCheckUpdates',
@@ -882,6 +956,7 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setSponsorBlockEnabled(bool value) {
+    if (settings.sponsorBlockEnabled == value) return Future.value();
     final prev = settings.sponsorBlockEnabled;
     return _runOrderedPersist(
       fieldKey: 'sponsorBlockEnabled',
@@ -893,19 +968,22 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setEnableLogging(bool value) {
+    if (settings.enableLogging == value) return Future.value();
     final prev = settings.enableLogging;
     return _runOrderedPersist(
       fieldKey: 'enableLogging',
       optimistic: settings.copyWith(enableLogging: value),
       persist: () async {
         await _settingsService.setEnableLogging(value, updateInMemory: false);
-        await LoggingService().setEnabled(value);
+        // SharedPreferences already persisted above — update LoggingService in memory only.
+        LoggingService().setLoggingEnabled(value);
       },
       rollbackField: (c) => c.copyWith(enableLogging: prev),
     );
   }
 
   Future<void> setUseDownloadArchive(bool value) {
+    if (settings.useDownloadArchive == value) return Future.value();
     final prev = settings.useDownloadArchive;
     return _runOrderedPersist(
       fieldKey: 'useDownloadArchive',
@@ -917,17 +995,20 @@ class PlatformSettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setOnboardingComplete(bool value) async {
+    if (settings.onboardingComplete == value) return;
     await _settingsService.setOnboardingComplete(value);
     notifyListeners();
   }
 
   Future<void> setSidebarExpanded(bool value) async {
+    if (settings.isSidebarExpanded == value) return;
     final future = _settingsService.setSidebarExpanded(value);
     notifyListeners();
     await future;
   }
 
   Future<void> setYtdlpAutoUpdated(bool value) async {
+    if (settings.ytdlpAutoUpdated == value) return;
     await _settingsService.setYtdlpAutoUpdated(value);
     notifyListeners();
   }

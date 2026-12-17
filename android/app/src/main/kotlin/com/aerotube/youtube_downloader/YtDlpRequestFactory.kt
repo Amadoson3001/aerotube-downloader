@@ -148,10 +148,10 @@ object YtDlpRequestFactory {
         options += YtDlpArg.Flag("--newline")
         // Pause/resume continues partial (.part) files after the process is killed.
         options += YtDlpArg.Flag("--continue")
-        // Throughput: larger HTTP chunks + buffer keep the pipe full on
-        // fast links (matches the Windows desktop download path).
+        // Throughput: larger HTTP chunks + 64K buffer (4x fewer syscalls vs 16K)
+        // keep the pipe full on fast links (matches Windows desktop path).
         options += YtDlpArg.Opt("--http-chunk-size", "10M")
-        options += YtDlpArg.Opt("--buffer-size", "16K")
+        options += YtDlpArg.Opt("--buffer-size", "64K")
 
         val concurrent = job.concurrentFragments
         if (concurrent != null && concurrent > 0) {

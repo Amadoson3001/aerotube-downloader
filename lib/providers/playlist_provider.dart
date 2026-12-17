@@ -21,6 +21,8 @@ class PlaylistProvider extends ChangeNotifier {
 
   // Selection state
   final Set<String> _selectedIds = {};
+  Set<String> _uniqueVideoIds = const {};
+  Set<String>? _cachedSelectedIds;
 
   // Batch settings (Video)
   String _selectedFormatId = 'best';
@@ -35,14 +37,16 @@ class PlaylistProvider extends ChangeNotifier {
   PlaylistInfo? get playlist => _playlist;
   String? get loadingStatus => _loadingStatus;
   String? get currentUrl => _currentUrl;
-  Set<String> get selectedIds => _selectedIds;
+  Set<String> get selectedIds =>
+      _cachedSelectedIds ??= Set<String>.unmodifiable(_selectedIds);
   int get selectedCount => _selectedIds.length;
-  bool get isAllSelected {
-    if (_playlist == null) return false;
-    // M28: playlists can repeat a video; Set dedupes so length comparison
-    // against videos.length never matches. Compare unique ids.
-    final uniqueIds = _playlist!.videos.map((v) => v.id).toSet();
-    return uniqueIds.isNotEmpty && _selectedIds.containsAll(uniqueIds);
+  bool get isAllSelected =>
+      _uniqueVideoIds.isNotEmpty &&
+      _selectedIds.length >= _uniqueVideoIds.length &&
+      _selectedIds.containsAll(_uniqueVideoIds);
+
+  void _invalidateSelectedCache() {
+    _cachedSelectedIds = null;
   }
 
   String get selectedFormatId => _selectedFormatId;
@@ -52,14 +56,25 @@ class PlaylistProvider extends ChangeNotifier {
   // VPN/clunkiness guards
   int _fetchGen = 0;
   DateTime _lastStatus = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _trailingStatusTimer;
   static const Duration _throttle = Duration(milliseconds: 250);
 
   void _throttledStatus(String s) {
+    if (s == _loadingStatus) return;
     _loadingStatus = s;
     final now = DateTime.now();
-    if (now.difference(_lastStatus) >= _throttle) {
+    final elapsed = now.difference(_lastStatus);
+    if (elapsed >= _throttle) {
+      _trailingStatusTimer?.cancel();
+      _trailingStatusTimer = null;
       _lastStatus = now;
       notifyListeners();
+    } else {
+      _trailingStatusTimer ??= Timer(_throttle - elapsed, () {
+        _trailingStatusTimer = null;
+        _lastStatus = DateTime.now();
+        notifyListeners();
+      });
     }
   }
 
@@ -88,8 +103,10 @@ class PlaylistProvider extends ChangeNotifier {
     _isLoading = true;
     _error = null;
     _playlist = null;
+    _uniqueVideoIds = const {};
     _currentUrl = url;
     _selectedIds.clear();
+    _invalidateSelectedCache();
     _loadingStatus = 'Initializing...';
     notifyListeners();
     _lastStatus = DateTime.now();
@@ -132,7 +149,11 @@ class PlaylistProvider extends ChangeNotifier {
       if (myGen != _fetchGen) return;
 
       _playlist = info;
-      _selectedIds.addAll(info.videos.map((v) => v.id));
+      _uniqueVideoIds = info.videos.map((v) => v.id).toSet();
+      _selectedIds
+        ..clear()
+        ..addAll(_uniqueVideoIds);
+      _invalidateSelectedCache();
     } catch (e, stackTrace) {
       if (myGen != _fetchGen) return;
       // H29: user cancel is not an error.
@@ -169,26 +190,30 @@ class PlaylistProvider extends ChangeNotifier {
     } else {
       _selectedIds.add(videoId);
     }
+    _invalidateSelectedCache();
     notifyListeners();
   }
 
   void setSelection(String videoId, bool selected) {
-    if (selected) {
-      _selectedIds.add(videoId);
-    } else {
-      _selectedIds.remove(videoId);
-    }
+    final changed = selected
+        ? _selectedIds.add(videoId)
+        : _selectedIds.remove(videoId);
+    if (!changed) return;
+    _invalidateSelectedCache();
     notifyListeners();
   }
 
   void selectAll() {
-    if (_playlist == null) return;
-    _selectedIds.addAll(_playlist!.videos.map((v) => v.id));
+    if (_playlist == null || isAllSelected) return;
+    _selectedIds.addAll(_uniqueVideoIds);
+    _invalidateSelectedCache();
     notifyListeners();
   }
 
   void deselectAll() {
+    if (_selectedIds.isEmpty) return;
     _selectedIds.clear();
+    _invalidateSelectedCache();
     notifyListeners();
   }
 
@@ -204,17 +229,24 @@ class PlaylistProvider extends ChangeNotifier {
 
   /// Release all playlist data from memory
   void clear() {
+    final wasLoading = _isLoading;
     _fetchGen++;
     _isLoading = false;
-    unawaited(
-      Future<void>.microtask(() async {
-        try {
-          await _ytdlpService.cancelFetch();
-        } catch (_) {}
-      }),
-    );
+    _trailingStatusTimer?.cancel();
+    _trailingStatusTimer = null;
+    if (wasLoading) {
+      unawaited(
+        Future<void>.microtask(() async {
+          try {
+            await _ytdlpService.cancelFetch();
+          } catch (_) {}
+        }),
+      );
+    }
     _playlist = null;
+    _uniqueVideoIds = const {};
     _selectedIds.clear();
+    _invalidateSelectedCache();
     _error = null;
     _currentUrl = null;
     _loadingStatus = null;
@@ -226,9 +258,17 @@ class PlaylistProvider extends ChangeNotifier {
     bool? audioOnly,
     AudioQuality? audioQuality,
   }) {
-    if (formatId != null) _selectedFormatId = formatId;
-    if (audioOnly != null) _audioOnly = audioOnly;
-    if (audioQuality != null) _audioQuality = audioQuality;
+    final nextFormat = formatId ?? _selectedFormatId;
+    final nextAudioOnly = audioOnly ?? _audioOnly;
+    final nextAudioQuality = audioQuality ?? _audioQuality;
+    if (nextFormat == _selectedFormatId &&
+        nextAudioOnly == _audioOnly &&
+        nextAudioQuality == _audioQuality) {
+      return;
+    }
+    _selectedFormatId = nextFormat;
+    _audioOnly = nextAudioOnly;
+    _audioQuality = nextAudioQuality;
     notifyListeners();
   }
 
@@ -320,7 +360,13 @@ class PlaylistProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    final wasLoading = _isLoading;
     _isDisposed = true;
+    _trailingStatusTimer?.cancel();
+    _trailingStatusTimer = null;
+    if (wasLoading) {
+      unawaited(_ytdlpService.cancelFetch().catchError((Object _) {}));
+    }
     super.dispose();
   }
 }

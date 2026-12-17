@@ -118,6 +118,10 @@ Win32Window::Win32Window() {
 Win32Window::~Win32Window() {
   --g_active_window_count;
   Destroy();
+  if (background_brush_ != nullptr) {
+    DeleteObject(background_brush_);
+    background_brush_ = nullptr;
+  }
 }
 
 bool Win32Window::Create(const std::wstring& title,
@@ -226,8 +230,19 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
 
+    case WM_ERASEBKGND: {
+      if (background_brush_ != nullptr) {
+        HDC hdc = reinterpret_cast<HDC>(wparam);
+        RECT rect;
+        GetClientRect(hwnd, &rect);
+        FillRect(hdc, &rect, background_brush_);
+        return 1;
+      }
+      break;
+    }
+
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (child_content_ != nullptr && IsWindowVisible(child_content_)) {
         SetFocus(child_content_);
       }
       return 0;
@@ -292,16 +307,25 @@ void Win32Window::OnDestroy() {
 }
 
 void Win32Window::UpdateTheme(HWND const window) {
-  DWORD light_mode;
+  DWORD light_mode = 0;
   DWORD light_mode_size = sizeof(light_mode);
   LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,
                                kGetPreferredBrightnessRegValue,
                                RRF_RT_REG_DWORD, nullptr, &light_mode,
                                &light_mode_size);
 
-  if (result == ERROR_SUCCESS) {
-    BOOL enable_dark_mode = light_mode == 0;
-    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                          &enable_dark_mode, sizeof(enable_dark_mode));
+  BOOL enable_dark_mode = (result != ERROR_SUCCESS) || (light_mode == 0);
+  DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &enable_dark_mode, sizeof(enable_dark_mode));
+
+  // Match AeroColors.dark.bg (#101116) / AeroColors.light.bg (#F5F6FA).
+  COLORREF bg_color =
+      enable_dark_mode ? RGB(0x10, 0x11, 0x16) : RGB(0xF5, 0xF6, 0xFA);
+  HBRUSH new_brush = CreateSolidBrush(bg_color);
+  if (new_brush != nullptr) {
+    if (background_brush_ != nullptr) {
+      DeleteObject(background_brush_);
+    }
+    background_brush_ = new_brush;
   }
 }

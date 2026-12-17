@@ -438,23 +438,21 @@ class _PlaylistScreenState extends State<PlaylistScreen> {
               final isSelected = provider.selectedIds.contains(video.id);
               final override = _itemQualityOverrides[video.id];
 
-              return RepaintBoundary(
-                child: PlaylistVideoCard(
-                  key: ValueKey(video.id),
-                  video: video,
-                  isSelected: isSelected,
-                  qualityOverride: override,
-                  onToggleSelection: () => provider.toggleSelection(video.id),
-                  onQualityOverrideChanged: (val) {
-                    setState(() {
-                      if (val == null) {
-                        _itemQualityOverrides.remove(video.id);
-                      } else {
-                        _itemQualityOverrides[video.id] = val;
-                      }
-                    });
-                  },
-                ),
+              return PlaylistVideoCard(
+                key: ValueKey(video.id),
+                video: video,
+                isSelected: isSelected,
+                qualityOverride: override,
+                onToggleSelection: () => provider.toggleSelection(video.id),
+                onQualityOverrideChanged: (val) {
+                  setState(() {
+                    if (val == null) {
+                      _itemQualityOverrides.remove(video.id);
+                    } else {
+                      _itemQualityOverrides[video.id] = val;
+                    }
+                  });
+                },
               );
             }, childCount: playlist.videos.length),
           ),

@@ -4,11 +4,11 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
-import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
 import '../../core/theme/tokens/typography.dart';
+import 'aero_skeleton.dart';
 
 /// A 16:9 video thumbnail tile with rounded corners, duration chip,
 /// skeleton shimmer placeholder, and cached network image loading.
@@ -48,7 +48,7 @@ class ThumbnailTile extends StatelessWidget {
     final radius = widgetOrDefaultRadius();
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final logicalW = width ?? 360.0;
-    final memCacheWidth = (logicalW * dpr).round().clamp(160, 720);
+    final memCacheWidth = (logicalW * dpr).round().clamp(96, 720);
 
     Widget content = AspectRatio(
       aspectRatio: 16 / 9,
@@ -139,9 +139,10 @@ class ThumbnailTile extends StatelessWidget {
       imageUrl: url,
       fit: fit,
       memCacheWidth: memCacheWidth,
+      maxWidthDiskCache: 720,
       fadeInDuration: const Duration(milliseconds: 120),
       fadeOutDuration: const Duration(milliseconds: 80),
-      placeholder: (context, _) => _ThumbnailShimmer(colors: colors),
+      placeholder: (context, _) => _ThumbnailPlaceholder(colors: colors),
       errorWidget: (context, _, __) => _buildFallback(colors),
     );
   }
@@ -184,76 +185,34 @@ class ThumbnailTile extends StatelessWidget {
   }
 }
 
-/// Dedicated shimmer widget scoped solely to [CachedNetworkImage.placeholder].
-/// Unmounting when the image loads automatically disposes the ticker.
-class _ThumbnailShimmer extends StatefulWidget {
+/// Lightweight thumbnail placeholder. Reuses an ancestor [AeroShimmerScope]
+/// controller when present, otherwise renders a zero-ticker tonal surface so
+/// loading 20+ thumbnails never spawns 20 simultaneous AnimationControllers.
+class _ThumbnailPlaceholder extends StatelessWidget {
   final AeroColors colors;
 
-  const _ThumbnailShimmer({required this.colors});
-
-  @override
-  State<_ThumbnailShimmer> createState() => _ThumbnailShimmerState();
-}
-
-class _ThumbnailShimmerState extends State<_ThumbnailShimmer>
-    with SingleTickerProviderStateMixin {
-  AnimationController? _controller;
-  bool _wantsShimmer = false;
-  bool _shimmerSyncScheduled = false;
-
-  void _requestShimmer(Duration motion) {
-    final run = motion > Duration.zero;
-    final running = _controller?.isAnimating ?? false;
-    if (_wantsShimmer == run && running == run) return;
-    _wantsShimmer = run;
-    if (_shimmerSyncScheduled) return;
-    _shimmerSyncScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _shimmerSyncScheduled = false;
-      if (!mounted) return;
-      if (!_wantsShimmer) {
-        _controller?.stop();
-        if (mounted) setState(() {});
-        return;
-      }
-      _controller ??= AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 1200),
-      );
-      if (!_controller!.isAnimating) _controller!.repeat();
-      setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _controller?.dispose();
-    super.dispose();
-  }
+  const _ThumbnailPlaceholder({required this.colors});
 
   @override
   Widget build(BuildContext context) {
-    _requestShimmer(
-      appMotionDuration(context, const Duration(milliseconds: 1200)),
-    );
-    final controller = _controller;
-    if (controller == null || !controller.isAnimating) {
-      return ColoredBox(color: widget.colors.surface2);
+    final shared = AeroShimmerScope.maybeOf(context);
+    if (shared == null) {
+      return ColoredBox(color: colors.surface2);
     }
 
     return RepaintBoundary(
       child: AnimatedBuilder(
-        animation: controller,
+        animation: shared,
         builder: (context, _) {
           return DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
-                begin: Alignment(-2.0 + controller.value * 4.0, -0.3),
-                end: Alignment(-0.5 + controller.value * 4.0, 0.3),
+                begin: Alignment(-2.0 + shared.value * 4.0, -0.3),
+                end: Alignment(-0.5 + shared.value * 4.0, 0.3),
                 colors: [
-                  widget.colors.surface2,
-                  widget.colors.surface3,
-                  widget.colors.surface2,
+                  colors.surface2,
+                  colors.surface3,
+                  colors.surface2,
                 ],
               ),
             ),

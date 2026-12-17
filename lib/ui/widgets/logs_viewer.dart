@@ -140,14 +140,16 @@ class LogsViewer extends StatelessWidget {
                         ],
                       ),
                     )
-                  : ListView.builder(
-                      reverse: true,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      itemCount: logs.length,
-                      itemBuilder: (context, index) {
-                        final log = logs[logs.length - 1 - index];
-                        return _LogEntryCard(log: log);
-                      },
+                  : SelectionArea(
+                      child: ListView.builder(
+                        reverse: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        itemCount: logs.length,
+                        itemBuilder: (context, index) {
+                          final log = logs[logs.length - 1 - index];
+                          return _LogEntryCard(log: log);
+                        },
+                      ),
                     ),
             ),
           ],
@@ -399,13 +401,13 @@ class _LogEntryCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 4),
-          SelectableText(
+          Text(
             log.message,
             style: AeroText.bodySm.copyWith(color: colors.onSurface),
           ),
           if (log.error != null) ...[
             const SizedBox(height: 4),
-            SelectableText(
+            Text(
               'Error: ${log.error}',
               style: AeroText.mono.copyWith(fontSize: 11, color: colors.danger),
             ),

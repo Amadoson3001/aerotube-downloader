@@ -455,9 +455,10 @@ class _MobileDownloadRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Selector<MobileDownloadProvider, _DownloadRowSnapshot?>(
       selector: (_, p) {
-        final list = p.activeDownloads;
-        if (index >= list.length) return null;
-        final item = list[index];
+        final ids = p.activeDownloadIds;
+        if (index >= ids.length) return null;
+        final item = p.activeDownloadById(ids[index]);
+        if (item == null) return null;
         return _DownloadRowSnapshot(
           title: item.title,
           progress: item.progress,
@@ -525,9 +526,10 @@ class _DesktopDownloadRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Selector<DownloadProvider, _DownloadRowSnapshot?>(
       selector: (_, p) {
-        final list = p.activeDownloads;
-        if (index >= list.length) return null;
-        final item = list[index];
+        final ids = p.activeDownloadIds;
+        if (index >= ids.length) return null;
+        final item = p.activeDownloadById(ids[index]);
+        if (item == null) return null;
         return _DownloadRowSnapshot(
           title: item.title,
           progress: item.progress,
@@ -785,10 +787,9 @@ class CompactDownloadProgress extends StatelessWidget {
     return Selector<DownloadProvider, _CompactSnapshot>(
       selector: (_, p) {
         final activeCount = p.activeCount;
-        final hasValidActive = activeCount > 0 && p.activeDownloads.isNotEmpty;
-        final progress = hasValidActive
-            ? p.activeDownloads.first.progress.clamp(0.0, 1.0)
-            : 0.0;
+        final first = p.firstActiveDownload;
+        final hasValidActive = first != null;
+        final progress = first?.progress.clamp(0.0, 1.0) ?? 0.0;
         return _CompactSnapshot(
           activeCount: activeCount,
           hasValidActive: hasValidActive,

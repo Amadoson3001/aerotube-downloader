@@ -406,6 +406,10 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val safeNameRegex = Regex("[^A-Za-z0-9._-]")
+    private val ioCopyBufferSize = 128 * 1024 // 128 KB (16x fewer syscalls than Kotlin's 8 KB default)
+
     private fun getShareableContentUri(file: File): Uri {
         if (!isAllowedShareFile(file)) {
             throw SecurityException("Refusing to share file outside allowed directories")
@@ -441,9 +445,9 @@ class MainActivity : FlutterActivity() {
             ?.forEach { it.delete() }
 
         // Last resort: copy into cache and share from FileProvider cache.
-        val safeName = File(file.name).name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val safeName = File(file.name).name.replace(safeNameRegex, "_")
         val cacheCopy = File(cacheDir, "share_${System.currentTimeMillis()}_$safeName")
-        file.copyTo(cacheCopy, overwrite = true)
+        file.copyTo(cacheCopy, overwrite = true, bufferSize = ioCopyBufferSize)
         return FileProvider.getUriForFile(applicationContext, authority, cacheCopy)
     }
 
@@ -483,7 +487,7 @@ class MainActivity : FlutterActivity() {
                 }
                 outStream.use { out ->
                     source.inputStream().use { input ->
-                        input.copyTo(out)
+                        input.copyTo(out, bufferSize = ioCopyBufferSize)
                     }
                 }
                 values.clear()
@@ -510,7 +514,7 @@ class MainActivity : FlutterActivity() {
             if (!dest.canonicalPath.startsWith(aeroTubeDir.canonicalPath + File.separator)) {
                 return false
             }
-            source.copyTo(dest, overwrite = true)
+            source.copyTo(dest, overwrite = true, bufferSize = ioCopyBufferSize)
             android.media.MediaScannerConnection.scanFile(
                 this,
                 arrayOf(dest.absolutePath),
@@ -564,15 +568,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        // Warm the engine off the main thread; method handlers re-check via ensureInit.
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                YtDlpEngine.ensureInit(applicationContext)
-            } catch (e: Throwable) {
-                Log.e(TAG, "YoutubeDL init failed", e)
-            }
-        }
-
+        // YtDlpApplication warms YtDlpEngine at background priority after
+        // first-frame startup, and method handlers re-check via ensureInit.
         pendingDeepLink = extractDeepLink(intent)
 
         // Original permissions channel
@@ -641,10 +638,16 @@ class MainActivity : FlutterActivity() {
                     startStoragePermissionFlow(result)
                 }
                 "canWritePublicDownloads" -> {
-                    result.success(canWritePublicDownloads())
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val ok = canWritePublicDownloads()
+                        mainHandler.post { try { result.success(ok) } catch (_: Throwable) {} }
+                    }
                 }
                 "hasStorageAccess" -> {
-                    result.success(resolveStorageAccessNow())
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val ok = resolveStorageAccessNow()
+                        mainHandler.post { try { result.success(ok) } catch (_: Throwable) {} }
+                    }
                 }
                 "getAppSpecificDownloadDir" -> {
                     try {
@@ -676,36 +679,38 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "getExternalDownloadDir" -> {
-                    try {
-                        val publicDir = android.os.Environment.getExternalStoragePublicDirectory(
-                            android.os.Environment.DIRECTORY_DOWNLOADS
-                        )
-                        val aeroTubeDir = File(publicDir, "AeroTube")
-                        var canWrite = false
-                        try {
-                            if (!aeroTubeDir.exists()) {
-                                aeroTubeDir.mkdirs()
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val resolvedPath = try {
+                            val publicDir = android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS
+                            )
+                            val aeroTubeDir = File(publicDir, "AeroTube")
+                            var canWrite = false
+                            try {
+                                if (!aeroTubeDir.exists()) {
+                                    aeroTubeDir.mkdirs()
+                                }
+                                val testFile = File(aeroTubeDir, ".probe_${System.currentTimeMillis()}")
+                                if (testFile.createNewFile()) {
+                                    testFile.delete()
+                                    canWrite = true
+                                }
+                            } catch (_: Throwable) {
+                                canWrite = false
                             }
-                            val testFile = File(aeroTubeDir, ".probe_${System.currentTimeMillis()}")
-                            if (testFile.createNewFile()) {
-                                testFile.delete()
-                                canWrite = true
-                            }
-                        } catch (_: Throwable) {
-                            canWrite = false
-                        }
 
-                        val targetDir = if (canWrite) {
-                            aeroTubeDir
-                        } else {
-                            val fallback = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
-                            fallback ?: aeroTubeDir
+                            val targetDir = if (canWrite) {
+                                aeroTubeDir
+                            } else {
+                                val fallback = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                                fallback ?: aeroTubeDir
+                            }
+                            targetDir.absolutePath
+                        } catch (e: Exception) {
+                            Log.e(TAG, "getExternalDownloadDir failed", e)
+                            context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)?.absolutePath
                         }
-                        result.success(targetDir.absolutePath)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "getExternalDownloadDir failed", e)
-                        val fallback = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
-                        result.success(fallback?.absolutePath)
+                        mainHandler.post { try { result.success(resolvedPath) } catch (_: Throwable) {} }
                     }
                 }
                 "getApiLevel" -> {
@@ -713,36 +718,38 @@ class MainActivity : FlutterActivity() {
                 }
                 "getFreeSpace" -> {
                     val path = call.argument<String>("path")
-                    try {
-                        val target = if (!path.isNullOrEmpty()) {
-                            File(path)
-                        } else {
-                            val publicDir = android.os.Environment.getExternalStoragePublicDirectory(
-                                android.os.Environment.DIRECTORY_DOWNLOADS
-                            )
-                            val aeroTubeDir = File(publicDir, "AeroTube")
-                            if (aeroTubeDir.exists() && aeroTubeDir.canWrite()) {
-                                aeroTubeDir
-                            } else if (publicDir != null && publicDir.exists()) {
-                                publicDir
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        try {
+                            val target = if (!path.isNullOrEmpty()) {
+                                File(path)
                             } else {
-                                context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: File("/")
+                                val publicDir = android.os.Environment.getExternalStoragePublicDirectory(
+                                    android.os.Environment.DIRECTORY_DOWNLOADS
+                                )
+                                val aeroTubeDir = File(publicDir, "AeroTube")
+                                if (aeroTubeDir.exists() && aeroTubeDir.canWrite()) {
+                                    aeroTubeDir
+                                } else if (publicDir != null && publicDir.exists()) {
+                                    publicDir
+                                } else {
+                                    context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: File("/")
+                                }
                             }
+                            // Walk up to nearest existing directory
+                            var dir: File? = target
+                            while (dir != null && !dir.exists()) {
+                                dir = dir.parentFile
+                            }
+                            val free = dir?.freeSpace ?: target.freeSpace
+                            // Also try usableSpace (accounts for quota)
+                            val usable = dir?.usableSpace ?: target.usableSpace
+                            // Return the smaller (more conservative)
+                            val available = minOf(free, usable)
+                            mainHandler.post { try { result.success(available) } catch (_: Throwable) {} }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "getFreeSpace failed for $path", e)
+                            mainHandler.post { try { result.error("FREE_SPACE_ERROR", e.message, null) } catch (_: Throwable) {} }
                         }
-                        // Walk up to nearest existing directory
-                        var dir: File? = target
-                        while (dir != null && !dir.exists()) {
-                            dir = dir.parentFile
-                        }
-                        val free = dir?.freeSpace ?: target.freeSpace
-                        // Also try usableSpace (accounts for quota)
-                        val usable = dir?.usableSpace ?: target.usableSpace
-                        // Return the smaller (more conservative)
-                        val available = minOf(free, usable)
-                        result.success(available)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "getFreeSpace failed for $path", e)
-                        result.error("FREE_SPACE_ERROR", e.message, null)
                     }
                 }
                 "scanMediaFile" -> {
@@ -962,7 +969,6 @@ class MainActivity : FlutterActivity() {
         // destroyed before the background work finishes. Use main looper + safe wrappers
         // so Dart Futures don't hang forever. Dart side also adds .timeout() as defense-in-depth.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, YTDLP_CHANNEL).setMethodCallHandler { call, result ->
-            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
             fun safeSuccess(value: Any?) {
                 mainHandler.post {
                     try { result.success(value) } catch (e: Throwable) {
@@ -1078,8 +1084,10 @@ class MainActivity : FlutterActivity() {
                                 audioQuality = audioQuality,
                                 // null → engine defaults to 4 (cellular-safe).
                                 concurrentFragments = concurrentFragments,
-                                // Isolate .part files from public Gallery.
-                                tempDir = File(cacheDir, "aerotube_temp").absolutePath,
+                                // Use same-filesystem hidden temp dir (with .nomedia) so finished
+                                // downloads complete via instant O(1) rename() instead of copying
+                                // multi-GB files across /data -> FUSE.
+                                tempDir = YtDlpEngine.resolveSameFsTempDir(applicationContext, outputPath),
                                 // printToFile owned by YtDlpEngine.startDownload
                                 // (per-process path oracle in cacheDir).
                                 printToFile = null
@@ -1331,39 +1339,48 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
 
-                    try {
-                        val file = File(filePath)
-                        if (!file.exists()) {
-                            result.error("FILE_NOT_FOUND", "File does not exist: $filePath", null)
-                            return@setMethodCallHandler
-                        }
-
-                        val mimeType = resolveMimeType(file)
-                        val contentUri = getShareableContentUri(file)
-
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(contentUri, mimeType)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            clipData = ClipData.newRawUri(file.name, contentUri)
-                        }
-
-                        val launchIntent = if (useChooser) {
-                            Intent.createChooser(intent, "Open with").apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        try {
+                            val file = File(filePath)
+                            if (!file.exists()) {
+                                mainHandler.post { try { result.error("FILE_NOT_FOUND", "File does not exist: $filePath", null) } catch (_: Throwable) {} }
+                                return@launch
                             }
-                        } else {
-                            intent
-                        }
 
-                        startActivity(launchIntent)
-                        result.success(true)
-                    } catch (e: ActivityNotFoundException) {
-                        Log.e(TAG, "No activity found to handle openFile: $filePath", e)
-                        result.error("NO_APP_FOUND", "No application found to open this file", null)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "openFile failed: $filePath", e)
-                        result.error("OPEN_ERROR", e.message, e.stackTraceToString())
+                            val mimeType = resolveMimeType(file)
+                            val contentUri = getShareableContentUri(file)
+
+                            mainHandler.post {
+                                try {
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(contentUri, mimeType)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        clipData = ClipData.newRawUri(file.name, contentUri)
+                                    }
+
+                                    val launchIntent = if (useChooser) {
+                                        Intent.createChooser(intent, "Open with").apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                    } else {
+                                        intent
+                                    }
+
+                                    startActivity(launchIntent)
+                                    result.success(true)
+                                } catch (e: ActivityNotFoundException) {
+                                    Log.e(TAG, "No activity found to handle openFile: $filePath", e)
+                                    result.error("NO_APP_FOUND", "No application found to open this file", null)
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "openFile failed: $filePath", e)
+                                    result.error("OPEN_ERROR", e.message, e.stackTraceToString())
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "openFile failed: $filePath", e)
+                            mainHandler.post { try { result.error("OPEN_ERROR", e.message, e.stackTraceToString()) } catch (_: Throwable) {} }
+                        }
                     }
                 }
                 "shareFile" -> {
@@ -1375,35 +1392,44 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
 
-                    try {
-                        val file = File(filePath)
-                        if (!file.exists()) {
-                            result.error("FILE_NOT_FOUND", "File does not exist: $filePath", null)
-                            return@setMethodCallHandler
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        try {
+                            val file = File(filePath)
+                            if (!file.exists()) {
+                                mainHandler.post { try { result.error("FILE_NOT_FOUND", "File does not exist: $filePath", null) } catch (_: Throwable) {} }
+                                return@launch
+                            }
+
+                            val mimeType = resolveMimeType(file)
+                            val contentUri = getShareableContentUri(file)
+
+                            mainHandler.post {
+                                try {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = mimeType
+                                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                                        clipData = ClipData.newRawUri(file.name, contentUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+
+                                    val chooser = Intent.createChooser(shareIntent, title ?: "Share").apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+
+                                    startActivity(chooser)
+                                    result.success(true)
+                                } catch (e: ActivityNotFoundException) {
+                                    Log.e(TAG, "No activity found to handle shareFile: $filePath", e)
+                                    result.error("NO_APP_FOUND", "No application found to share this file", null)
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "shareFile failed: $filePath", e)
+                                    result.error("SHARE_ERROR", e.message, e.stackTraceToString())
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "shareFile failed: $filePath", e)
+                            mainHandler.post { try { result.error("SHARE_ERROR", e.message, e.stackTraceToString()) } catch (_: Throwable) {} }
                         }
-
-                        val mimeType = resolveMimeType(file)
-                        val contentUri = getShareableContentUri(file)
-
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = mimeType
-                            putExtra(Intent.EXTRA_STREAM, contentUri)
-                            clipData = ClipData.newRawUri(file.name, contentUri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-
-                        val chooser = Intent.createChooser(shareIntent, title ?: "Share").apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-
-                        startActivity(chooser)
-                        result.success(true)
-                    } catch (e: ActivityNotFoundException) {
-                        Log.e(TAG, "No activity found to handle shareFile: $filePath", e)
-                        result.error("NO_APP_FOUND", "No application found to share this file", null)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "shareFile failed: $filePath", e)
-                        result.error("SHARE_ERROR", e.message, e.stackTraceToString())
                     }
                 }
                 "openFolder" -> {

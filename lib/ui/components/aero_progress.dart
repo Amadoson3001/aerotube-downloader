@@ -54,23 +54,17 @@ class AeroProgress extends StatefulWidget {
 
 class _AeroProgressState extends State<AeroProgress>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _shimmerController;
+  // Lazily allocated only when value == null (indeterminate) so determinate
+  // download bars don't allocate an unused AnimationController + Ticker.
+  AnimationController? _shimmerController;
   bool _wantsShimmer = false;
   bool _shimmerSyncScheduled = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _shimmerController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1400),
-    );
-  }
 
   /// Controller listeners must not fire during build. Starting or stopping
   /// the shimmer is deferred to the next frame.
   void _requestShimmer(bool run) {
-    if (_wantsShimmer == run && _shimmerController.isAnimating == run) return;
+    final isAnimating = _shimmerController?.isAnimating ?? false;
+    if (_wantsShimmer == run && isAnimating == run) return;
     _wantsShimmer = run;
     if (_shimmerSyncScheduled) return;
     _shimmerSyncScheduled = true;
@@ -78,16 +72,23 @@ class _AeroProgressState extends State<AeroProgress>
       _shimmerSyncScheduled = false;
       if (!mounted) return;
       if (_wantsShimmer) {
-        if (!_shimmerController.isAnimating) _shimmerController.repeat();
-      } else if (_shimmerController.isAnimating) {
-        _shimmerController.stop();
+        final ctrl = _shimmerController ??= AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 1400),
+        );
+        if (!ctrl.isAnimating) {
+          ctrl.repeat();
+          setState(() {});
+        }
+      } else if (_shimmerController?.isAnimating == true) {
+        _shimmerController!.stop();
       }
     });
   }
 
   @override
   void dispose() {
-    _shimmerController.dispose();
+    _shimmerController?.dispose();
     super.dispose();
   }
 
@@ -128,28 +129,29 @@ class _AeroProgressState extends State<AeroProgress>
       const Duration(milliseconds: 1400),
     );
 
-    if (effectiveDuration == Duration.zero) {
-      // Reduced motion: steady soft progress bar
-      return Container(
-        color: trackColor,
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: FractionallySizedBox(
-            widthFactor: 0.5,
-            child: Container(color: activeColor),
+    final shimmerCtrl = _shimmerController;
+    if (effectiveDuration == Duration.zero || shimmerCtrl == null) {
+      // A steady tint indicates activity without implying 50% completion.
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: Color.alphaBlend(
+            activeColor.withValues(alpha: 0.45),
+            trackColor,
           ),
+          borderRadius: widget.borderRadius ?? AeroRadius.fullBorderRadius,
         ),
+        child: const SizedBox.expand(),
       );
     }
 
     return RepaintBoundary(
       child: AnimatedBuilder(
-        animation: _shimmerController,
+        animation: shimmerCtrl,
         builder: (context, child) {
           return CustomPaint(
             size: Size.infinite,
             painter: _IndeterminateShimmerPainter(
-              animationValue: _shimmerController.value,
+              animationValue: shimmerCtrl.value,
               trackColor: trackColor,
               shimmerColor: activeColor,
               glowColor: glowColor,
@@ -191,6 +193,10 @@ class _AeroProgressState extends State<AeroProgress>
 }
 
 class _DeterminateProgressPainter extends CustomPainter {
+  static final Paint _trackPaint = Paint()..style = PaintingStyle.fill;
+  static final Paint _activePaint = Paint()..style = PaintingStyle.fill;
+  static final Paint _glowPaint = Paint()..style = PaintingStyle.fill;
+
   final double progress;
   final Color trackColor;
   final Color activeColor;
@@ -210,10 +216,8 @@ class _DeterminateProgressPainter extends CustomPainter {
     final trackRRect = RRect.fromRectAndRadius(rect, radius);
 
     // Track background
-    final trackPaint = Paint()
-      ..color = trackColor
-      ..style = PaintingStyle.fill;
-    canvas.drawRRect(trackRRect, trackPaint);
+    _trackPaint.color = trackColor;
+    canvas.drawRRect(trackRRect, _trackPaint);
 
     if (progress <= 0.0) return;
 
@@ -225,19 +229,16 @@ class _DeterminateProgressPainter extends CustomPainter {
     canvas.clipRRect(trackRRect);
 
     // Active progress fill
-    final activePaint = Paint()
-      ..color = activeColor
-      ..style = PaintingStyle.fill;
-    canvas.drawRRect(activeRRect, activePaint);
+    _activePaint.color = activeColor;
+    canvas.drawRRect(activeRRect, _activePaint);
 
     // Faint glow at the head (lightweight translucent circle without MaskFilter.blur)
     if (fillWidth > 2.0 && fillWidth < size.width) {
-      final glowPaint = Paint()
-        ..color = glowColor.withValues(alpha: 0.35);
+      _glowPaint.color = glowColor.withValues(alpha: 0.35);
       canvas.drawCircle(
         Offset(fillWidth, size.height / 2),
         size.height * 1.2,
-        glowPaint,
+        _glowPaint,
       );
     }
 
@@ -254,6 +255,10 @@ class _DeterminateProgressPainter extends CustomPainter {
 }
 
 class _IndeterminateShimmerPainter extends CustomPainter {
+  static final Paint _trackPaint = Paint()..style = PaintingStyle.fill;
+  static final Paint _shimmerPaint = Paint()..style = PaintingStyle.fill;
+  static final Paint _glowPaint = Paint()..style = PaintingStyle.fill;
+
   final double animationValue;
   final Color trackColor;
   final Color shimmerColor;
@@ -273,17 +278,15 @@ class _IndeterminateShimmerPainter extends CustomPainter {
     final trackRRect = RRect.fromRectAndRadius(rect, radius);
 
     // Draw track
-    final trackPaint = Paint()
-      ..color = trackColor
-      ..style = PaintingStyle.fill;
-    canvas.drawRRect(trackRRect, trackPaint);
+    _trackPaint.color = trackColor;
+    canvas.drawRRect(trackRRect, _trackPaint);
 
     canvas.save();
     canvas.clipRRect(trackRRect);
 
     // Calculate shimmer band (width is 45% of total width)
     final bandWidth = size.width * 0.45;
-    final totalDistance = size.width + bandWidth * 2;
+    final totalDistance = size.width + bandWidth;
     final currentLeft = (animationValue * totalDistance) - bandWidth;
 
     final bandRect = Rect.fromLTWH(currentLeft, 0, bandWidth, size.height);
@@ -299,18 +302,14 @@ class _IndeterminateShimmerPainter extends CustomPainter {
       stops: const [0.0, 0.25, 0.5, 0.75, 1.0],
     );
 
-    final shimmerPaint = Paint()
-      ..shader = gradient.createShader(bandRect)
-      ..style = PaintingStyle.fill;
-
-    canvas.drawRect(bandRect, shimmerPaint);
+    _shimmerPaint.shader = gradient.createShader(bandRect);
+    canvas.drawRect(bandRect, _shimmerPaint);
 
     // Subtle glow at the head (lightweight translucent circle without MaskFilter.blur)
     final headX = currentLeft + bandWidth * 0.75;
     if (headX > 0 && headX < size.width) {
-      final glowPaint = Paint()
-        ..color = glowColor.withValues(alpha: 0.35);
-      canvas.drawCircle(Offset(headX, size.height / 2), size.height, glowPaint);
+      _glowPaint.color = glowColor.withValues(alpha: 0.35);
+      canvas.drawCircle(Offset(headX, size.height / 2), size.height, _glowPaint);
     }
 
     canvas.restore();

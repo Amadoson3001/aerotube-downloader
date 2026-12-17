@@ -39,30 +39,39 @@ class CookieServiceAndroid extends CookieService {
   final LoggingService _logger = LoggingService();
 
   bool _isLoggedIn = false;
+  bool _isInitialized = false;
+  bool _authTokenLoaded = false;
+  Future<void>? _initFuture;
   DateTime? _tokenExpiry;
   String? _cachedAuthToken;
 
-  /// Initialize the service
+  /// Initialize the service (idempotent single-flight).
+  /// Defers Android Keystore / EncryptedSharedPreferences reads until an auth
+  /// token is actually requested, avoiding 150-600 ms of cold-start crypto I/O.
   @override
-  Future<void> init() async {
+  Future<void> init({SharedPreferences? prefs}) {
+    if (_isInitialized) return Future<void>.value();
+    return _initFuture ??= _initInternal(prefs: prefs);
+  }
+
+  Future<void> _initInternal({SharedPreferences? prefs}) async {
     try {
       // Load login status from shared preferences
-      final prefs = await SharedPreferences.getInstance();
-      _isLoggedIn = prefs.getBool(_isLoggedInKey) ?? false;
+      final resolvedPrefs = prefs ?? await SharedPreferences.getInstance();
+      _isLoggedIn = resolvedPrefs.getBool(_isLoggedInKey) ?? false;
 
-      final expiryTimestamp = prefs.getString(_tokenExpiryKey);
+      final expiryTimestamp = resolvedPrefs.getString(_tokenExpiryKey);
       if (expiryTimestamp != null) {
-        _tokenExpiry = DateTime.parse(expiryTimestamp);
+        _tokenExpiry = DateTime.tryParse(expiryTimestamp);
       }
-
-      // Load cached auth token
-      _cachedAuthToken = await _secureStorage.read(key: _authTokenKey);
+      _isInitialized = true;
 
       _logger.info(
         'CookieServiceAndroid initialized',
         component: 'CookieServiceAndroid',
       );
     } catch (e, stackTrace) {
+      _initFuture = null;
       _logger.error(
         'Failed to initialize CookieServiceAndroid',
         component: 'CookieServiceAndroid',
@@ -72,9 +81,29 @@ class CookieServiceAndroid extends CookieService {
     }
   }
 
+  /// Lazily read the auth token from Android Keystore on demand.
+  Future<String?> _ensureAuthTokenLoaded() async {
+    if (!_isInitialized) await init();
+    if (!_isLoggedIn) return null;
+    if (_authTokenLoaded) return _cachedAuthToken;
+    try {
+      _cachedAuthToken = await _secureStorage.read(key: _authTokenKey);
+      _authTokenLoaded = true;
+    } catch (e, stackTrace) {
+      _logger.error(
+        'Failed to read auth token from secure storage',
+        component: 'CookieServiceAndroid',
+        error: e,
+        stackTrace: stackTrace,
+      );
+    }
+    return _cachedAuthToken;
+  }
+
   /// Check if user is logged in
   @override
   Future<bool> get isLoggedIn async {
+    if (!_isInitialized) await init();
     // Check token expiry
     if (_tokenExpiry != null && DateTime.now().isAfter(_tokenExpiry!)) {
       _isLoggedIn = false;
@@ -85,10 +114,13 @@ class CookieServiceAndroid extends CookieService {
 
   /// Get last login time (from token expiry)
   @override
-  Future<DateTime?> get lastLoginTime async => _tokenExpiry;
+  Future<DateTime?> get lastLoginTime async {
+    if (!_isInitialized) await init();
+    return _tokenExpiry;
+  }
 
-  /// Get cached auth token
-  Future<String?> get authToken async => _cachedAuthToken;
+  /// Get cached auth token (lazily loaded from secure storage when logged in)
+  Future<String?> get authToken => _ensureAuthTokenLoaded();
 
   /// Perform YouTube login using flutter_web_auth_2
   Future<bool> login({Function(String status)? onStatus}) async {
@@ -261,6 +293,7 @@ class CookieServiceAndroid extends CookieService {
       // Store access token
       await _secureStorage.write(key: _authTokenKey, value: accessToken);
       _cachedAuthToken = accessToken;
+      _authTokenLoaded = true;
 
       // Store refresh token
       await _secureStorage.write(key: _refreshTokenKey, value: refreshToken);
@@ -379,6 +412,7 @@ class CookieServiceAndroid extends CookieService {
       await prefs.remove(_isLoggedInKey);
 
       _cachedAuthToken = null;
+      _authTokenLoaded = false;
       _tokenExpiry = null;
       _isLoggedIn = false;
 
@@ -402,7 +436,11 @@ class CookieServiceAndroid extends CookieService {
   /// Get cookie file path for yt-dlp (Android uses tokens instead)
   @override
   Future<String?> get cookieFilePath async {
-    if (!_isLoggedIn || _cachedAuthToken == null) {
+    if (!await isLoggedIn) {
+      return null;
+    }
+    final token = await _ensureAuthTokenLoaded();
+    if (token == null) {
       return null;
     }
 
@@ -475,8 +513,8 @@ class CookieServiceAndroid extends CookieService {
 
     try {
       final file = File(filePath);
-      if (!file.parent.existsSync()) {
-        file.parent.createSync(recursive: true);
+      if (!await file.parent.exists()) {
+        await file.parent.create(recursive: true);
       }
 
       final dir = await getApplicationSupportDirectory();
@@ -524,6 +562,7 @@ class CookieServiceAndroid extends CookieService {
 
       if (_cachedAuthToken != null) {
         await _secureStorage.write(key: _authTokenKey, value: _cachedAuthToken);
+        _authTokenLoaded = true;
         _isLoggedIn = true;
         await _updateLoginStatus(true);
       }

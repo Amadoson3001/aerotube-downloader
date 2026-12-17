@@ -40,9 +40,12 @@ class SettingsService {
       AppConstants.prefIsSidebarExpanded;
 
   late SharedPreferences _prefs;
+  bool _isInitialized = false;
+  Future<void>? _initFuture;
   AppSettings _settings = AppSettings();
 
   AppSettings get settings => _settings;
+  SharedPreferences? get prefs => _isInitialized ? _prefs : null;
 
   /// Updates the in-memory settings snapshot immediately for optimistic UI
   /// feedback before asynchronous persistence completes.
@@ -78,9 +81,13 @@ class SettingsService {
   bool get ytdlpAutoUpdated => _settings.ytdlpAutoUpdated;
   bool get isSidebarExpanded => _settings.isSidebarExpanded;
 
-  Future<void> init() async {
-    _prefs = await SharedPreferences.getInstance();
-    await loadSettings();
+  Future<void> init() {
+    if (_isInitialized) return Future<void>.value();
+    return _initFuture ??= () async {
+      _prefs = await SharedPreferences.getInstance();
+      await loadSettings();
+      _isInitialized = true;
+    }();
   }
 
   Future<void> loadSettings() async {
@@ -139,120 +146,115 @@ class SettingsService {
     return null;
   }
 
+  Future<void> _writeBoolIfChanged(String key, bool value) {
+    if (_prefs.get(key) == value) return Future<void>.value();
+    return _prefs.setBool(key, value);
+  }
+
+  Future<void> _writeIntIfChanged(String key, int value) {
+    if (_prefs.get(key) == value) return Future<void>.value();
+    return _prefs.setInt(key, value);
+  }
+
+  Future<void> _writeNullableIntIfChanged(String key, int? value) {
+    if (value == null) {
+      if (!_prefs.containsKey(key)) return Future<void>.value();
+      return _prefs.remove(key);
+    }
+    if (_prefs.get(key) == value) return Future<void>.value();
+    return _prefs.setInt(key, value);
+  }
+
+  Future<void> _writeStringIfChanged(String key, String value) {
+    if (_prefs.get(key) == value) return Future<void>.value();
+    return _prefs.setString(key, value);
+  }
+
+  Future<void> _writeNullableStringIfChanged(String key, String? value) {
+    if (value == null || value.isEmpty) {
+      if (!_prefs.containsKey(key)) return Future<void>.value();
+      return _prefs.remove(key);
+    }
+    if (_prefs.get(key) == value) return Future<void>.value();
+    return _prefs.setString(key, value);
+  }
+
   /// Bulk save settings to SharedPreferences and update in-memory state.
+  /// Only writes keys whose value actually changed, in parallel.
   Future<void> saveSettings([AppSettings? settingsToSave]) async {
     if (settingsToSave != null) {
       _settings = settingsToSave;
     }
 
-    if (_settings.ytdlpPath != null && _settings.ytdlpPath!.isNotEmpty) {
-      await _prefs.setString(keyYtdlpPath, _settings.ytdlpPath!);
-    } else {
-      await _prefs.remove(keyYtdlpPath);
-    }
-
-    if (_settings.ffmpegPath != null && _settings.ffmpegPath!.isNotEmpty) {
-      await _prefs.setString(keyFfmpegPath, _settings.ffmpegPath!);
-    } else {
-      await _prefs.remove(keyFfmpegPath);
-    }
-    await _prefs.setBool(keyIsYtdlpManaged, _settings.isYtdlpManaged);
-
-    if (_settings.outputPath != null && _settings.outputPath!.isNotEmpty) {
-      await _prefs.setString(keyOutputPath, _settings.outputPath!);
-    } else {
-      await _prefs.remove(keyOutputPath);
-    }
-
-    await _prefs.setInt(
-      keyMaxConcurrentDownloads,
-      _settings.maxConcurrentDownloads,
-    );
-    await _prefs.setString(keyDefaultQuality, _settings.defaultQuality);
-    await _prefs.setBool(keyEmbedThumbnail, _settings.embedThumbnail);
-    await _prefs.setBool(keyEmbedMetadata, _settings.embedMetadata);
-    await _prefs.setBool(keyAutoMergeStreams, _settings.autoMergeStreams);
-    await _prefs.setString(
-      keyDefaultSubtitleLanguage,
-      _settings.defaultSubtitleLanguage,
-    );
-
-    await _prefs.setInt(keyThemeMode, _settings.themeMode.index);
-    await _prefs.setBool(keyAmoledDark, _settings.amoledDark);
-    if (_settings.accentColorValue != null) {
-      await _prefs.setInt(keyAccentColor, _settings.accentColorValue!);
-    } else {
-      await _prefs.remove(keyAccentColor);
-    }
-    await _prefs.setBool(keyEnableAnimations, _settings.enableAnimations);
-
-    await _prefs.setBool(keyEnableCookies, _settings.enableCookies);
-    if (_settings.cookiePath != null && _settings.cookiePath!.isNotEmpty) {
-      await _prefs.setString(keyCookiePath, _settings.cookiePath!);
-    } else {
-      await _prefs.remove(keyCookiePath);
-    }
-    if (_settings.cookieBrowser != null && _settings.cookieBrowser!.isNotEmpty) {
-      await _prefs.setString(keyCookieBrowser, _settings.cookieBrowser!);
-    } else {
-      await _prefs.remove(keyCookieBrowser);
-    }
-    if (_settings.youtubeProfileImageUrl != null &&
-        _settings.youtubeProfileImageUrl!.isNotEmpty) {
-      await _prefs.setString(
+    await Future.wait([
+      _writeNullableStringIfChanged(keyYtdlpPath, _settings.ytdlpPath),
+      _writeNullableStringIfChanged(keyFfmpegPath, _settings.ffmpegPath),
+      _writeBoolIfChanged(keyIsYtdlpManaged, _settings.isYtdlpManaged),
+      _writeNullableStringIfChanged(keyOutputPath, _settings.outputPath),
+      _writeIntIfChanged(
+        keyMaxConcurrentDownloads,
+        _settings.maxConcurrentDownloads,
+      ),
+      _writeStringIfChanged(keyDefaultQuality, _settings.defaultQuality),
+      _writeBoolIfChanged(keyEmbedThumbnail, _settings.embedThumbnail),
+      _writeBoolIfChanged(keyEmbedMetadata, _settings.embedMetadata),
+      _writeBoolIfChanged(keyAutoMergeStreams, _settings.autoMergeStreams),
+      _writeStringIfChanged(
+        keyDefaultSubtitleLanguage,
+        _settings.defaultSubtitleLanguage,
+      ),
+      _writeIntIfChanged(keyThemeMode, _settings.themeMode.index),
+      _writeBoolIfChanged(keyAmoledDark, _settings.amoledDark),
+      _writeNullableIntIfChanged(keyAccentColor, _settings.accentColorValue),
+      _writeBoolIfChanged(keyEnableAnimations, _settings.enableAnimations),
+      _writeBoolIfChanged(keyEnableCookies, _settings.enableCookies),
+      _writeNullableStringIfChanged(keyCookiePath, _settings.cookiePath),
+      _writeNullableStringIfChanged(keyCookieBrowser, _settings.cookieBrowser),
+      _writeNullableStringIfChanged(
         keyYoutubeProfileImageUrl,
-        _settings.youtubeProfileImageUrl!,
-      );
-    } else {
-      await _prefs.remove(keyYoutubeProfileImageUrl);
-    }
-
-    await _prefs.setBool(keyEnableNotifications, _settings.enableNotifications);
-    await _prefs.setBool(keyAutoCheckUpdates, _settings.autoCheckUpdates);
-    await _prefs.setBool(keySponsorBlockEnabled, _settings.sponsorBlockEnabled);
-    await _prefs.setBool(keyUseDownloadArchive, _settings.useDownloadArchive);
-    await _prefs.setBool(keyEnableLogging, _settings.enableLogging);
-    await _prefs.setBool(keyOnboardingComplete, _settings.onboardingComplete);
-    await _prefs.setBool(keyYtdlpAutoUpdated, _settings.ytdlpAutoUpdated);
-    await _prefs.setBool(keyIsSidebarExpanded, _settings.isSidebarExpanded);
+        _settings.youtubeProfileImageUrl,
+      ),
+      _writeBoolIfChanged(
+        keyEnableNotifications,
+        _settings.enableNotifications,
+      ),
+      _writeBoolIfChanged(keyAutoCheckUpdates, _settings.autoCheckUpdates),
+      _writeBoolIfChanged(
+        keySponsorBlockEnabled,
+        _settings.sponsorBlockEnabled,
+      ),
+      _writeBoolIfChanged(keyUseDownloadArchive, _settings.useDownloadArchive),
+      _writeBoolIfChanged(keyEnableLogging, _settings.enableLogging),
+      _writeBoolIfChanged(keyOnboardingComplete, _settings.onboardingComplete),
+      _writeBoolIfChanged(keyYtdlpAutoUpdated, _settings.ytdlpAutoUpdated),
+      _writeBoolIfChanged(keyIsSidebarExpanded, _settings.isSidebarExpanded),
+    ]);
   }
 
-  // Setters that update state and persist
+  // Setters that update state and persist only when the value actually changed
   Future<void> setSidebarExpanded(bool value) async {
     _settings = _settings.copyWith(isSidebarExpanded: value);
-    await _prefs.setBool(keyIsSidebarExpanded, value);
+    await _writeBoolIfChanged(keyIsSidebarExpanded, value);
   }
 
   Future<void> setYtdlpPath(String? path) async {
     _settings = _settings.copyWith(ytdlpPath: path);
-    if (path == null || path.isEmpty) {
-      await _prefs.remove(keyYtdlpPath);
-    } else {
-      await _prefs.setString(keyYtdlpPath, path);
-    }
+    await _writeNullableStringIfChanged(keyYtdlpPath, path);
   }
 
   Future<void> setFfmpegPath(String? path) async {
     _settings = _settings.copyWith(ffmpegPath: path);
-    if (path == null || path.isEmpty) {
-      await _prefs.remove(keyFfmpegPath);
-    } else {
-      await _prefs.setString(keyFfmpegPath, path);
-    }
+    await _writeNullableStringIfChanged(keyFfmpegPath, path);
   }
 
   Future<void> setIsYtdlpManaged(bool value) async {
     _settings = _settings.copyWith(isYtdlpManaged: value);
-    await _prefs.setBool(keyIsYtdlpManaged, value);
+    await _writeBoolIfChanged(keyIsYtdlpManaged, value);
   }
 
   Future<void> setOutputPath(String? path) async {
     _settings = _settings.copyWith(outputPath: path);
-    if (path == null || path.isEmpty) {
-      await _prefs.remove(keyOutputPath);
-    } else {
-      await _prefs.setString(keyOutputPath, path);
-    }
+    await _writeNullableStringIfChanged(keyOutputPath, path);
   }
 
   Future<void> setMaxConcurrentDownloads(
@@ -262,7 +264,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(maxConcurrentDownloads: value);
     }
-    await _prefs.setInt(keyMaxConcurrentDownloads, value);
+    await _writeIntIfChanged(keyMaxConcurrentDownloads, value);
   }
 
   Future<void> setDefaultQuality(
@@ -272,7 +274,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(defaultQuality: value);
     }
-    await _prefs.setString(keyDefaultQuality, value);
+    await _writeStringIfChanged(keyDefaultQuality, value);
   }
 
   Future<void> setEmbedThumbnail(
@@ -282,7 +284,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(embedThumbnail: value);
     }
-    await _prefs.setBool(keyEmbedThumbnail, value);
+    await _writeBoolIfChanged(keyEmbedThumbnail, value);
   }
 
   Future<void> setEmbedMetadata(
@@ -292,7 +294,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(embedMetadata: value);
     }
-    await _prefs.setBool(keyEmbedMetadata, value);
+    await _writeBoolIfChanged(keyEmbedMetadata, value);
   }
 
   Future<void> setAutoMergeStreams(
@@ -302,7 +304,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(autoMergeStreams: value);
     }
-    await _prefs.setBool(keyAutoMergeStreams, value);
+    await _writeBoolIfChanged(keyAutoMergeStreams, value);
   }
 
   Future<void> setDefaultSubtitleLanguage(
@@ -312,7 +314,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(defaultSubtitleLanguage: value);
     }
-    await _prefs.setString(keyDefaultSubtitleLanguage, value);
+    await _writeStringIfChanged(keyDefaultSubtitleLanguage, value);
   }
 
   Future<void> setThemeMode(
@@ -322,7 +324,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(themeMode: mode);
     }
-    await _prefs.setInt(keyThemeMode, mode.index);
+    await _writeIntIfChanged(keyThemeMode, mode.index);
   }
 
   Future<void> setAmoledDark(
@@ -332,7 +334,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(amoledDark: value);
     }
-    await _prefs.setBool(keyAmoledDark, value);
+    await _writeBoolIfChanged(keyAmoledDark, value);
   }
 
   Future<void> setAccentColor(
@@ -342,11 +344,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(accentColorValue: colorValue);
     }
-    if (colorValue == null) {
-      await _prefs.remove(keyAccentColor);
-    } else {
-      await _prefs.setInt(keyAccentColor, colorValue);
-    }
+    await _writeNullableIntIfChanged(keyAccentColor, colorValue);
   }
 
   Future<void> setEnableAnimations(
@@ -356,7 +354,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(enableAnimations: value);
     }
-    await _prefs.setBool(keyEnableAnimations, value);
+    await _writeBoolIfChanged(keyEnableAnimations, value);
   }
 
   Future<void> setEnableCookies(
@@ -366,34 +364,22 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(enableCookies: value);
     }
-    await _prefs.setBool(keyEnableCookies, value);
+    await _writeBoolIfChanged(keyEnableCookies, value);
   }
 
   Future<void> setCookiePath(String? path) async {
     _settings = _settings.copyWith(cookiePath: path);
-    if (path == null || path.isEmpty) {
-      await _prefs.remove(keyCookiePath);
-    } else {
-      await _prefs.setString(keyCookiePath, path);
-    }
+    await _writeNullableStringIfChanged(keyCookiePath, path);
   }
 
   Future<void> setCookieBrowser(String? browser) async {
     _settings = _settings.copyWith(cookieBrowser: browser);
-    if (browser == null || browser.isEmpty) {
-      await _prefs.remove(keyCookieBrowser);
-    } else {
-      await _prefs.setString(keyCookieBrowser, browser);
-    }
+    await _writeNullableStringIfChanged(keyCookieBrowser, browser);
   }
 
   Future<void> setYoutubeProfileImageUrl(String? url) async {
     _settings = _settings.copyWith(youtubeProfileImageUrl: url);
-    if (url == null || url.isEmpty) {
-      await _prefs.remove(keyYoutubeProfileImageUrl);
-    } else {
-      await _prefs.setString(keyYoutubeProfileImageUrl, url);
-    }
+    await _writeNullableStringIfChanged(keyYoutubeProfileImageUrl, url);
   }
 
   Future<void> setEnableNotifications(
@@ -403,7 +389,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(enableNotifications: value);
     }
-    await _prefs.setBool(keyEnableNotifications, value);
+    await _writeBoolIfChanged(keyEnableNotifications, value);
   }
 
   Future<void> setAutoCheckUpdates(
@@ -413,7 +399,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(autoCheckUpdates: value);
     }
-    await _prefs.setBool(keyAutoCheckUpdates, value);
+    await _writeBoolIfChanged(keyAutoCheckUpdates, value);
   }
 
   Future<void> setSponsorBlockEnabled(
@@ -423,7 +409,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(sponsorBlockEnabled: value);
     }
-    await _prefs.setBool(keySponsorBlockEnabled, value);
+    await _writeBoolIfChanged(keySponsorBlockEnabled, value);
   }
 
   Future<void> setUseDownloadArchive(
@@ -433,7 +419,7 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(useDownloadArchive: value);
     }
-    await _prefs.setBool(keyUseDownloadArchive, value);
+    await _writeBoolIfChanged(keyUseDownloadArchive, value);
   }
 
   Future<void> setEnableLogging(
@@ -443,16 +429,16 @@ class SettingsService {
     if (updateInMemory) {
       _settings = _settings.copyWith(enableLogging: value);
     }
-    await _prefs.setBool(keyEnableLogging, value);
+    await _writeBoolIfChanged(keyEnableLogging, value);
   }
 
   Future<void> setOnboardingComplete(bool value) async {
     _settings = _settings.copyWith(onboardingComplete: value);
-    await _prefs.setBool(keyOnboardingComplete, value);
+    await _writeBoolIfChanged(keyOnboardingComplete, value);
   }
 
   Future<void> setYtdlpAutoUpdated(bool value) async {
     _settings = _settings.copyWith(ytdlpAutoUpdated: value);
-    await _prefs.setBool(keyYtdlpAutoUpdated, value);
+    await _writeBoolIfChanged(keyYtdlpAutoUpdated, value);
   }
 }

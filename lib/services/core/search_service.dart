@@ -4,6 +4,7 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart'
     hide SearchResult;
 import '../../core/utils/error_helper.dart';
 import '../../models/search_video_result.dart';
+import 'fast_youtube_metadata_service.dart';
 import 'logging_service.dart';
 
 /// Optional yt-dlp `ytsearchN:` fallback used when youtube_explode fails.
@@ -16,12 +17,15 @@ typedef YtdlpSearchFallback = Future<List<SearchVideoResult>> Function(
 typedef ExplodeSearchFn = Future<VideoSearchList> Function(String query);
 
 class SearchService {
-  final YoutubeExplode? _ownedYt;
+  final YoutubeExplode? _ytClient;
+  final bool _ownsYt;
   final ExplodeSearchFn? _explodeSearchOverride;
   final LoggingService _logger = LoggingService();
   VideoSearchList? _currentSearchPage;
   String? _currentSearchQuery;
   int _requestToken = 0;
+
+  static final RegExp _multiSpaceRegex = RegExp(r'\s+');
 
   /// Injected by SearchProvider when a platform yt-dlp service is available.
   final YtdlpSearchFallback? ytdlpFallback;
@@ -29,19 +33,27 @@ class SearchService {
     this.ytdlpFallback,
     YoutubeExplode? youtubeExplode,
     ExplodeSearchFn? explodeSearchOverride,
-  }) : _ownedYt = explodeSearchOverride == null
-           ? (youtubeExplode ?? YoutubeExplode())
+  }) : _ytClient = explodeSearchOverride == null
+           ? (youtubeExplode ?? FastYouTubeMetadataService.sharedExplode)
            : null,
+       _ownsYt = false,
        _explodeSearchOverride = explodeSearchOverride;
 
-  YoutubeExplode get _yt => _ownedYt!;
+  YoutubeExplode get _yt => _ytClient!;
 
   // Simple in-memory cache for VPN / repeated queries
   final Map<String, List<SearchVideoResult>> _cache = {};
   final Map<String, VideoSearchList> _pageCache = {};
   final Map<String, DateTime> _cacheTime = {};
+  final Map<String, Future<List<SearchVideoResult>>> _inFlight = {};
+  List<SearchVideoResult>? _cachedTrending;
+  DateTime? _trendingCacheTime;
   static const Duration _cacheExpiry = Duration(minutes: 5);
+  static const Duration _trendingCacheExpiry = Duration(minutes: 15);
   static const int _maxCacheEntries = 30;
+
+  static String _normalizeKey(String query) =>
+      query.trim().toLowerCase().replaceAll(_multiSpaceRegex, ' ');
 
   /// Default single overall deadline for a search request (explode + fallback).
   static const Duration defaultOverallBudget = Duration(seconds: 16);
@@ -55,11 +67,25 @@ class SearchService {
     _currentSearchQuery = null;
   }
 
+  void _evictExpired() {
+    final now = DateTime.now();
+    final expired = <String>[];
+    _cacheTime.forEach((k, t) {
+      if (now.difference(t) >= _cacheExpiry) expired.add(k);
+    });
+    for (final k in expired) {
+      _cache.remove(k);
+      _pageCache.remove(k);
+      _cacheTime.remove(k);
+    }
+  }
+
   void _storeCache(
     String key,
     List<SearchVideoResult> results, {
     VideoSearchList? page,
   }) {
+    _evictExpired();
     if (_cache.length >= _maxCacheEntries && !_cache.containsKey(key)) {
       final oldest = _cacheTime.entries
           .reduce((a, b) => a.value.isBefore(b.value) ? a : b)
@@ -84,25 +110,55 @@ class SearchService {
   }) async {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return [];
+    final cacheKey = _normalizeKey(trimmed);
 
     final myToken = ++_requestToken;
     bool cancelled() => (isCancelled?.call() ?? false) || myToken != _requestToken;
 
     // Cache hit — also restore cached VideoSearchList so pagination works.
-    final cached = _cache[trimmed];
+    final cached = _cache[cacheKey];
     if (cached != null) {
-      final t = _cacheTime[trimmed];
+      final t = _cacheTime[cacheKey];
       if (t != null && DateTime.now().difference(t) < _cacheExpiry) {
         _logger.debug('Search cache hit for "$trimmed"', component: 'SearchService');
-        _currentSearchQuery = trimmed;
-        _currentSearchPage = _pageCache[trimmed];
+        _currentSearchQuery = cacheKey;
+        _currentSearchPage = _pageCache[cacheKey];
         return List<SearchVideoResult>.from(cached);
       } else {
-        _cache.remove(trimmed);
-        _pageCache.remove(trimmed);
-        _cacheTime.remove(trimmed);
+        _cache.remove(cacheKey);
+        _pageCache.remove(cacheKey);
+        _cacheTime.remove(cacheKey);
       }
     }
+
+    // Deduplicate concurrent identical searches.
+    final existingInFlight = _inFlight[cacheKey];
+    if (existingInFlight != null) {
+      return existingInFlight;
+    }
+
+    final future = _executeSearch(
+      trimmed: trimmed,
+      cacheKey: cacheKey,
+      overallBudget: overallBudget,
+      cancelled: cancelled,
+    );
+    _inFlight[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlight[cacheKey], future)) {
+        _inFlight.remove(cacheKey);
+      }
+    }
+  }
+
+  Future<List<SearchVideoResult>> _executeSearch({
+    required String trimmed,
+    required String cacheKey,
+    required Duration overallBudget,
+    required bool Function() cancelled,
+  }) async {
 
     final stopwatch = Stopwatch()..start();
     Duration remaining() {
@@ -146,16 +202,16 @@ class SearchService {
 
         if (searchList.isEmpty) {
           _logger.warning('No results found for query: $trimmed', component: 'SearchService');
-          _currentSearchQuery = trimmed;
+          _currentSearchQuery = cacheKey;
           _currentSearchPage = null;
           // Empty from explode could be bot-blocking; allow fallback below.
           break;
         }
 
-        _currentSearchQuery = trimmed;
+        _currentSearchQuery = cacheKey;
         _currentSearchPage = searchList;
         final mapped = _mapVideos(searchList);
-        _storeCache(trimmed, mapped, page: searchList);
+        _storeCache(cacheKey, mapped, page: searchList);
         return mapped;
       } on TimeoutException catch (e, stack) {
         lastError = e;
@@ -208,9 +264,9 @@ class SearchService {
         final results = await fallback(trimmed, limit: 15).timeout(remForFallback);
         if (cancelled()) return [];
         if (results.isNotEmpty) {
-          _currentSearchQuery = trimmed;
+          _currentSearchQuery = cacheKey;
           _currentSearchPage = null;
-          _storeCache(trimmed, results);
+          _storeCache(cacheKey, results);
           return results;
         }
       } catch (e, stack) {
@@ -248,7 +304,7 @@ class SearchService {
     if (page == null) return [];
     if (expectedQuery != null &&
         pageQuery != null &&
-        expectedQuery.trim() != pageQuery) {
+        _normalizeKey(expectedQuery) != pageQuery) {
       return [];
     }
     final myToken = _requestToken;
@@ -257,7 +313,8 @@ class SearchService {
       try {
         final nextPage = await page.nextPage().timeout(timeout);
         if (myToken != _requestToken) return [];
-        if (expectedQuery != null && _currentSearchQuery != expectedQuery.trim()) {
+        if (expectedQuery != null &&
+            _currentSearchQuery != _normalizeKey(expectedQuery)) {
           return [];
         }
         if (nextPage == null) return [];
@@ -304,33 +361,59 @@ class SearchService {
     return [];
   }
 
-  Future<List<SearchVideoResult>> getTrendingVideos() async {
-    const perTermTimeout = Duration(seconds: 10);
+  Future<List<SearchVideoResult>> getTrendingVideos({
+    bool Function()? isCancelled,
+  }) async {
+    // Return cached trending results within 15m TTL.
+    if (_cachedTrending != null &&
+        _trendingCacheTime != null &&
+        DateTime.now().difference(_trendingCacheTime!) < _trendingCacheExpiry) {
+      return List<SearchVideoResult>.from(_cachedTrending!);
+    }
+
+    const perTermTimeout = Duration(seconds: 5);
     try {
       _logger.info('Fetching trending videos', component: 'SearchService');
 
-      final searchTerms = ['trending', 'popular videos', 'music', 'gaming'];
+      const searchTerms = ['trending', 'popular videos', 'music'];
 
       for (final term in searchTerms) {
-        for (int attempt = 1; attempt <= 2; attempt++) {
-          try {
-            final searchList = await _yt.search.search(term, filter: TypeFilters.video).timeout(perTermTimeout);
-            if (searchList.isNotEmpty) {
-              return _mapVideos(searchList);
-            }
-            break; // empty, try next term
-          } on TimeoutException catch (e) {
-            _logger.warning('Trending timeout term "$term" attempt $attempt: $e', component: 'SearchService');
-            if (attempt < 2) await Future.delayed(Duration(milliseconds: 300 * attempt));
-            continue;
-          } catch (e) {
-            _logger.warning('Failed to fetch trending with term "$term" attempt $attempt: $e', component: 'SearchService');
-            if (_isTransientNetworkError(e) && attempt < 2) {
-              await Future.delayed(Duration(milliseconds: 400));
-              continue;
-            }
-            break;
+        if (isCancelled?.call() == true) return [];
+        try {
+          final searchList = await _yt.search
+              .search(term, filter: TypeFilters.video)
+              .timeout(perTermTimeout);
+          if (isCancelled?.call() == true) return [];
+          if (searchList.isNotEmpty) {
+            final mapped = _mapVideos(searchList);
+            _cachedTrending = mapped;
+            _trendingCacheTime = DateTime.now();
+            return mapped;
           }
+        } catch (e) {
+          _logger.warning(
+            'Failed to fetch trending with term "$term": $e',
+            component: 'SearchService',
+          );
+        }
+      }
+
+      // Fallback to yt-dlp if explode is bot-blocked.
+      final fallback = ytdlpFallback;
+      if (fallback != null && isCancelled?.call() != true) {
+        try {
+          final results = await fallback('trending', limit: 15)
+              .timeout(const Duration(seconds: 8));
+          if (results.isNotEmpty) {
+            _cachedTrending = results;
+            _trendingCacheTime = DateTime.now();
+            return results;
+          }
+        } catch (e) {
+          _logger.warning(
+            'yt-dlp trending fallback failed: $e',
+            component: 'SearchService',
+          );
         }
       }
 
@@ -342,7 +425,9 @@ class SearchService {
   }
 
   void dispose() {
-    _ownedYt?.close();
+    if (_ownsYt) {
+      _ytClient?.close();
+    }
   }
 
   List<SearchVideoResult> _mapVideos(Iterable<Video> videos) {

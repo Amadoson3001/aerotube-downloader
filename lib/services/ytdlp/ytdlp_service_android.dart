@@ -495,7 +495,7 @@ class YtdlpServiceAndroid implements YtdlpToolService {
 
     final future = () async {
       try {
-        final result = await NativeYtdlpAndroid.getPlaylistInfo(
+        final info = await NativeYtdlpAndroid.getPlaylistInfoParsed(
           url,
           cookiesPath: _enableCookies ? _cookiePath : null,
           userAgent: _userAgent,
@@ -505,19 +505,6 @@ class YtdlpServiceAndroid implements YtdlpToolService {
 
         _checkFetchGeneration(gen);
 
-        _logger.debug(
-          'Raw playlist info result keys: ${result.keys.join(', ')}',
-          component: 'YtdlpServiceAndroid',
-        );
-
-        final playlistData = result['playlist'];
-        if (playlistData == null) {
-          throw YtdlpAndroidException('No playlist object found in result');
-        }
-
-        final info = PlaylistInfo.fromJson(
-          result['playlist'] as Map<String, dynamic>,
-        );
         _playlistCache.put(cacheKey, info);
         return info;
       } on NativeFetchCancelledException catch (e) {
@@ -591,7 +578,6 @@ class YtdlpServiceAndroid implements YtdlpToolService {
     int? concurrentFragments,
     Function(double progress, String line, int eta)? onProgress,
   }) async {
-    StreamSubscription<Map<String, dynamic>>? progressSubscription;
     try {
       // Build format string.
       //
@@ -624,26 +610,6 @@ class YtdlpServiceAndroid implements YtdlpToolService {
         'Enqueueing download: $url -> $outputPath (format=$format)',
         component: 'YtdlpServiceAndroid',
       );
-
-      if (onProgress != null) {
-        progressSubscription = NativeYtdlpAndroid.downloadEvents.listen((
-          event,
-        ) {
-          if (event['process_id'] == processIdToUse &&
-              event['event'] == 'progress') {
-            final progress = (event['progress'] as num?)?.toDouble() ?? 0.0;
-            final eta = (event['eta'] as num?)?.toInt() ?? 0;
-            // Kotlin sends `line` as a String (the yt-dlp stdout progress
-            // text, e.g. "[download] 45.2% of 150MiB at 5MiB/s ETA 00:30"),
-            // NOT a number. Casting to `num?` threw a TypeError on every
-            // progress event (M15). Read it as a String instead; callers that
-            // need the speed value parse it via the progress-line regex (see
-            // MobileDownloadProvider._extractSpeedBytesPerSecond).
-            final line = (event['line'] ?? '').toString();
-            onProgress(progress, line, eta);
-          }
-        });
-      }
 
       final result = await NativeYtdlpAndroid.downloadVideo(
         url: url,
@@ -684,10 +650,6 @@ class YtdlpServiceAndroid implements YtdlpToolService {
         stackTrace: stackTrace,
       );
       return null;
-    } finally {
-      // Optional caller progress subscription is only for the enqueue call;
-      // ongoing progress is consumed by the provider via downloadEvents.
-      await progressSubscription?.cancel();
     }
   }
 

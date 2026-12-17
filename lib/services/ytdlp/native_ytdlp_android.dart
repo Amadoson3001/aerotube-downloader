@@ -1,13 +1,48 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import '../../models/playlist_info.dart';
 import '../../models/video_info.dart';
 import '../core/logging_service.dart';
 import '../../core/utils/url_validator.dart';
 
 Map<String, dynamic> _decodeJsonMap(String raw) =>
     jsonDecode(raw) as Map<String, dynamic>;
+
+({bool cancelled, String? error, PlaylistInfo? info}) _decodeAndParsePlaylistInfo(
+  String raw,
+) {
+  final parsed = jsonDecode(raw) as Map<String, dynamic>;
+  if (parsed['cancelled'] == true) {
+    return (
+      cancelled: true,
+      error: parsed['error']?.toString() ?? 'Fetch cancelled by user',
+      info: null,
+    );
+  }
+  if (parsed['success'] == false) {
+    return (
+      cancelled: false,
+      error: parsed['error']?.toString() ?? 'Unknown error',
+      info: null,
+    );
+  }
+  final playlistData = parsed['playlist'];
+  if (playlistData is! Map<String, dynamic>) {
+    return (
+      cancelled: false,
+      error: 'No playlist object found in result',
+      info: null,
+    );
+  }
+  return (
+    cancelled: false,
+    error: null,
+    info: PlaylistInfo.fromJson(playlistData),
+  );
+}
 
 ({bool cancelled, String? error, VideoInfo? info}) _decodeAndParseVideoInfo(
   String raw,
@@ -55,16 +90,36 @@ class NativeYtdlpAndroid {
     'com.aerotube.youtube_downloader/ytdlp_android/events',
   );
 
-  static Stream<Map<String, dynamic>>? _downloadEvents;
+  static StreamController<Map<String, dynamic>>? _downloadEventsController;
+  static StreamSubscription<dynamic>? _rawEventsSub;
 
+  /// Shared broadcast stream that maps each native event ONCE regardless of
+  /// listener count (avoids per-subscriber LinkedHashMap allocation on every tick).
   static Stream<Map<String, dynamic>> get downloadEvents {
-    _downloadEvents ??= _eventsChannel.receiveBroadcastStream().map((event) {
-      if (event is Map) {
-        return event.map((key, value) => MapEntry(key.toString(), value));
-      }
-      return <String, dynamic>{};
-    });
-    return _downloadEvents!;
+    _downloadEventsController ??=
+        StreamController<Map<String, dynamic>>.broadcast(
+          onListen: () {
+            _rawEventsSub ??= _eventsChannel.receiveBroadcastStream().listen(
+              (event) {
+                final mapped = event is Map
+                    ? event.map((key, value) => MapEntry(key.toString(), value))
+                    : <String, dynamic>{};
+                _downloadEventsController?.add(mapped);
+              },
+              onError: (Object error, StackTrace st) {
+                _downloadEventsController?.addError(error, st);
+              },
+            );
+          },
+          onCancel: () {
+            final sub = _rawEventsSub;
+            _rawEventsSub = null;
+            if (sub != null) {
+              unawaited(sub.cancel());
+            }
+          },
+        );
+    return _downloadEventsController!.stream;
   }
 
   /// Get yt-dlp version from native library
@@ -114,19 +169,6 @@ class NativeYtdlpAndroid {
   }) async {
     try {
       final validatedUrl = _validateUrl(url);
-      LoggingService().debug(
-        'getVideoInfo called for: $validatedUrl (requestId=$requestId)',
-        component: 'NativeYtdlpAndroid',
-      );
-      LoggingService().debug(
-        'cookiesPath: $cookiesPath',
-        component: 'NativeYtdlpAndroid',
-      );
-      LoggingService().debug(
-        'userAgent: $userAgent',
-        component: 'NativeYtdlpAndroid',
-      );
-
       // B24 fix: add 90s timeout matching provider budget
       final result = await _channel.invokeMethod<String>('getVideoInfo', {
         'url': validatedUrl,
@@ -254,6 +296,44 @@ class NativeYtdlpAndroid {
     }
   }
 
+  /// Get and parse [PlaylistInfo] inside a single background isolate pass,
+  /// avoiding deep-copying a multi-MB raw Map across isolate boundaries.
+  static Future<PlaylistInfo> getPlaylistInfoParsed(
+    String url, {
+    String? cookiesPath,
+    String? userAgent,
+    String? playlistItems,
+    String? requestId,
+  }) async {
+    try {
+      final validatedUrl = _validateUrl(url);
+      final result = await _channel.invokeMethod<String>('getPlaylistInfo', {
+        'url': validatedUrl,
+        'cookies_path': cookiesPath,
+        'user_agent': userAgent,
+        'playlist_items': playlistItems,
+        if (requestId != null) 'request_id': requestId,
+      }).timeout(const Duration(seconds: 90));
+
+      if (result == null) {
+        throw Exception('Failed to get playlist info: null response');
+      }
+
+      final outcome = await compute(_decodeAndParsePlaylistInfo, result);
+      if (outcome.cancelled) {
+        throw NativeFetchCancelledException(
+          outcome.error ?? 'Fetch cancelled by user',
+        );
+      }
+      if (outcome.info == null) {
+        throw Exception(outcome.error ?? 'Unknown error');
+      }
+      return outcome.info!;
+    } on PlatformException catch (e) {
+      throw Exception('Platform error: ${e.message}');
+    }
+  }
+
   /// yt-dlp `ytsearchN:query` fallback when youtube_explode search fails.
   static Future<Map<String, dynamic>> searchVideos(
     String query, {
@@ -347,8 +427,8 @@ class NativeYtdlpAndroid {
         throw Exception('Failed to enqueue download: null response');
       }
 
-      final parsed = await compute(_decodeJsonMap, result);
-      return parsed;
+      // Tiny ~50-byte enqueue ack — decode directly without spawning an isolate.
+      return jsonDecode(result) as Map<String, dynamic>;
     } on PlatformException catch (e) {
       throw Exception('Platform error: ${e.message}');
     } catch (e) {
@@ -404,8 +484,8 @@ class NativeYtdlpAndroid {
         throw Exception('Failed to update yt-dlp: null response');
       }
 
-      final parsed = await compute(_decodeJsonMap, result);
-      return parsed;
+      // Small JSON status ack — decode directly without spawning an isolate.
+      return jsonDecode(result) as Map<String, dynamic>;
     } on PlatformException catch (e) {
       throw Exception('Platform error: ${e.message}');
     } catch (e) {

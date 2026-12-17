@@ -107,7 +107,14 @@ class VideoProvider extends ChangeNotifier {
   String get loadingStatus => _loadingStatus;
   bool get hasError => _errorMessage != null;
   String get currentUrl => _currentUrl;
-  List<String> get fetchLogs => List.unmodifiable(_fetchLogs);
+  static final HttpClient _sharedProbeClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 3)
+    ..idleTimeout = const Duration(seconds: 15);
+  Timer? _trailingStatusTimer;
+  List<String>? _cachedFetchLogs;
+
+  List<String> get fetchLogs =>
+      _cachedFetchLogs ??= List<String>.unmodifiable(_fetchLogs);
   String? get technicalError => _technicalError;
   bool get requiresYtdlpUpdate => _requiresYtdlpUpdate;
 
@@ -235,12 +242,22 @@ class VideoProvider extends ChangeNotifier {
   }
 
   void _throttledStatusUpdate(String status) {
+    if (status == _loadingStatus) return;
     _loadingStatus = status;
     _appendFetchLog(status);
     final now = DateTime.now();
-    if (now.difference(_lastStatusNotify) >= _statusThrottle) {
+    final elapsed = now.difference(_lastStatusNotify);
+    if (elapsed >= _statusThrottle) {
+      _trailingStatusTimer?.cancel();
+      _trailingStatusTimer = null;
       _lastStatusNotify = now;
       notifyListeners();
+    } else {
+      _trailingStatusTimer ??= Timer(_statusThrottle - elapsed, () {
+        _trailingStatusTimer = null;
+        _lastStatusNotify = DateTime.now();
+        notifyListeners();
+      });
     }
   }
 
@@ -262,8 +279,7 @@ class VideoProvider extends ChangeNotifier {
           final percent = (p * 100).clamp(0, 100).toInt();
           final status = 'Updating yt-dlp $percent%...';
           if (status == _loadingStatus) return;
-          _loadingStatus = status;
-          notifyListeners();
+          _throttledStatusUpdate(status);
         },
         onStatus: (status) {
           if (generation != _fetchGen || _isDisposed) return;
@@ -412,7 +428,7 @@ class VideoProvider extends ChangeNotifier {
         url,
         onProgress: (status) {
           if (myGen != _fetchGen || _isDisposed) return;
-          _setLoadingStatus(status);
+          _throttledStatusUpdate(status);
         },
       );
       late final VideoInfo fetchedInfo;
@@ -448,7 +464,6 @@ class VideoProvider extends ChangeNotifier {
       _playlistInfo = null;
 
       if (_videoInfo != null) {
-        _setLoadingStatus('Organizing download formats…');
         _processFormats();
         _appendFetchLog(
           'Found ${_videoInfo!.formats.length} available stream formats',
@@ -608,16 +623,24 @@ class VideoProvider extends ChangeNotifier {
     final List<ResolutionOption> options = [];
 
     formatsByRes.forEach((height, formats) {
-      // Sort by estimated size / effective bitrate (heuristic when vbr/tbr null) to ensure meaningful order
-      formats.sort((a, b) {
-        final aSize = a.estimatedFilesize(dur) ?? 0;
-        final bSize = b.estimatedFilesize(dur) ?? 0;
-        if (aSize != bSize) return bSize.compareTo(aSize);
-        final aKbps = a.effectiveBitrateKbps ?? 0;
-        final bKbps = b.effectiveBitrateKbps ?? 0;
-        if (aKbps != bKbps) return bKbps.compareTo(aKbps);
-        return (b.height ?? 0).compareTo(a.height ?? 0);
-      });
+      // Precompute sort keys once per format (avoids O(N log N) repeated heuristic/codec calculations).
+      if (formats.length > 1) {
+        final sizeKey = <FormatInfo, int>{};
+        final kbpsKey = <FormatInfo, double>{};
+        for (final f in formats) {
+          sizeKey[f] = f.estimatedFilesize(dur) ?? 0;
+          kbpsKey[f] = f.effectiveBitrateKbps ?? 0;
+        }
+        formats.sort((a, b) {
+          final aSize = sizeKey[a]!;
+          final bSize = sizeKey[b]!;
+          if (aSize != bSize) return bSize.compareTo(aSize);
+          final aKbps = kbpsKey[a]!;
+          final bKbps = kbpsKey[b]!;
+          if (aKbps != bKbps) return bKbps.compareTo(aKbps);
+          return (b.height ?? 0).compareTo(a.height ?? 0);
+        });
+      }
 
       final bestFormat = formats.first;
 
@@ -691,110 +714,103 @@ class VideoProvider extends ChangeNotifier {
 
   Future<void> _probeHeadSizes() async {
     if (_videoInfo == null) return;
-    // Collect formats that are currently estimated via heuristic (no exact, no approx, tbr/vbr missing)
+    // Collect up to 4 heuristic formats (reserving 1 slot for bestAudio if needed).
     final toProbe = <FormatInfo>[];
     final seen = <String>{};
+    final perResCounts = <int?, int>{};
+
+    final bestAudio = _selectedAudioMergeStream;
+    final shouldProbeAudio = bestAudio != null &&
+        bestAudio.filesize == null &&
+        bestAudio.filesizeApprox == null &&
+        bestAudio.url != null &&
+        bestAudio.url!.startsWith('http');
+    final maxVideoProbes = shouldProbeAudio ? 3 : 4;
+
     for (final res in _availableResolutions) {
       for (final f in res.formats) {
-        if (f.filesize != null) continue; // exact exists
-        if (f.filesizeApprox != null) continue; // approx exists (already ~)
+        if (f.filesize != null || f.filesizeApprox != null) continue;
         if (f.url == null || f.url!.isEmpty || !f.url!.startsWith('http')) {
           continue;
         }
         if (seen.contains(f.formatId)) continue;
-        // Limit to 2 per resolution to be efficient
-        final perResCount = toProbe.where((x) => x.height == f.height).length;
-        if (perResCount >= 2) continue;
+        final count = perResCounts[f.height] ?? 0;
+        if (count >= 2) continue;
+        perResCounts[f.height] = count + 1;
         seen.add(f.formatId);
         toProbe.add(f);
-        if (toProbe.length >= 8) break;
+        if (toProbe.length >= maxVideoProbes) break;
       }
-      if (toProbe.length >= 8) break;
+      if (toProbe.length >= maxVideoProbes) break;
     }
-    if (toProbe.isEmpty) return;
-    // Also probe best audio if heuristic
-    final bestAudio = _selectedAudioMergeStream;
-    if (bestAudio != null &&
-        bestAudio.filesize == null &&
-        bestAudio.filesizeApprox == null &&
-        bestAudio.url != null &&
-        bestAudio.url!.startsWith('http') &&
-        !seen.contains(bestAudio.formatId)) {
+    if (shouldProbeAudio && !seen.contains(bestAudio.formatId)) {
       toProbe.add(bestAudio);
     }
     if (toProbe.isEmpty) return;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-    try {
-      final probeFutures = toProbe.take(4).map((fmt) async {
-        if (_cachedVideoId != _videoInfo?.id) return null;
-        if (fmt.url == null) return null;
-        try {
-          final uri = Uri.parse(fmt.url!);
-          final req = await client
-              .openUrl('HEAD', uri)
-              .timeout(const Duration(seconds: 3));
-          req.headers.set('User-Agent', 'AeroTube/1.0');
-          final resp = await req.close().timeout(const Duration(seconds: 3));
-          final lenStr =
-              resp.headers.value(HttpHeaders.contentLengthHeader) ??
-              resp.headers.value('content-length');
-          final len = int.tryParse(lenStr ?? '');
-          await resp.drain();
-          if (len != null && len > 1024) {
-            return MapEntry(fmt.formatId, len);
-          }
-        } catch (_) {
-          // per-format failure ignored
-        }
-        return null;
-      });
 
-      final results = await Future.wait(probeFutures);
-      if (_isDisposed || _cachedVideoId != _videoInfo?.id || _videoInfo == null) {
-        return;
+    final videoIdAtStart = _videoInfo?.id;
+    final probeFutures = toProbe.map((fmt) async {
+      if (_isDisposed || _cachedVideoId != videoIdAtStart) return null;
+      if (fmt.url == null) return null;
+      try {
+        final uri = Uri.parse(fmt.url!);
+        final req = await _sharedProbeClient
+            .openUrl('HEAD', uri)
+            .timeout(const Duration(seconds: 3));
+        req.headers.set('User-Agent', 'AeroTube/1.0');
+        final resp = await req.close().timeout(const Duration(seconds: 3));
+        final lenStr =
+            resp.headers.value(HttpHeaders.contentLengthHeader) ??
+            resp.headers.value('content-length');
+        final len = int.tryParse(lenStr ?? '');
+        await resp.drain<void>();
+        if (len != null && len > 1024) {
+          return MapEntry(fmt.formatId, len);
+        }
+      } catch (_) {
+        // per-format failure ignored
       }
+      return null;
+    });
 
-      bool anyApplied = false;
-      for (final res in results) {
-        if (res != null) {
-          _videoInfo!.applyProbedSize(res.key, res.value);
-          anyApplied = true;
-          LoggingService().debug(
-            'HEAD probed ${res.key}: ${res.value} bytes',
-            component: 'VideoProvider',
-          );
-        }
-      }
+    final results = await Future.wait(probeFutures);
+    if (_isDisposed || _cachedVideoId != videoIdAtStart || _videoInfo == null) {
+      return;
+    }
 
-      if (anyApplied) {
-        // H11: preserve the user's selection across probe-driven reprocessing.
-        final prevAudioOnly = _audioOnly;
-        final prevHeight = _selectedResolution?.height;
-        final prevAudioId = _selectedAudioMergeStream?.formatId;
-        final prevOverrideId = _selectedVideoFormatOverride?.formatId;
-        _cachedResolutions = null;
-        _processFormats(probeSizes: false);
-        _audioOnly = prevAudioOnly;
-        if (prevHeight != null) {
-          _selectedResolution = _availableResolutions.firstWhere(
-            (r) => r.height == prevHeight,
-            orElse: () => _selectedResolution ?? _availableResolutions.first,
-          );
-        }
-        if (prevAudioId != null) {
-          _selectedAudioMergeStream = _videoInfo?.audioOnlyFormats
-              .where((f) => f.formatId == prevAudioId)
-              .firstOrNull;
-        }
-        if (prevOverrideId != null) {
-          _selectedVideoFormatOverride = _videoInfo?.formats
-              .where((f) => f.formatId == prevOverrideId)
-              .firstOrNull;
-        }
-        notifyListeners();
+    final probedMap = <String, int>{};
+    for (final res in results) {
+      if (res != null) {
+        probedMap[res.key] = res.value;
       }
-    } finally {
-      client.close(force: true);
+    }
+
+    if (probedMap.isNotEmpty && _videoInfo!.applyProbedSizes(probedMap)) {
+      // H11: preserve the user's selection across probe-driven reprocessing.
+      final prevAudioOnly = _audioOnly;
+      final prevHeight = _selectedResolution?.height;
+      final prevAudioId = _selectedAudioMergeStream?.formatId;
+      final prevOverrideId = _selectedVideoFormatOverride?.formatId;
+      _cachedResolutions = null;
+      _processFormats(probeSizes: false);
+      _audioOnly = prevAudioOnly;
+      if (prevHeight != null) {
+        _selectedResolution = _availableResolutions.firstWhere(
+          (r) => r.height == prevHeight,
+          orElse: () => _selectedResolution ?? _availableResolutions.first,
+        );
+      }
+      if (prevAudioId != null) {
+        _selectedAudioMergeStream = _videoInfo?.audioOnlyFormats
+            .where((f) => f.formatId == prevAudioId)
+            .firstOrNull;
+      }
+      if (prevOverrideId != null) {
+        _selectedVideoFormatOverride = _videoInfo?.formats
+            .where((f) => f.formatId == prevOverrideId)
+            .firstOrNull;
+      }
+      notifyListeners();
     }
   }
 
@@ -960,6 +976,7 @@ class VideoProvider extends ChangeNotifier {
     _requiresYtdlpUpdate = false;
     _isPreviewOnly = false;
     _fetchLogs.clear();
+    _cachedFetchLogs = null;
     _subtitlesEnabled = false;
     _embedSubtitles = false;
     _selectedSubtitles.clear();
@@ -975,6 +992,7 @@ class VideoProvider extends ChangeNotifier {
 
   void _resetFetchLogs() {
     _fetchLogs.clear();
+    _cachedFetchLogs = null;
   }
 
   void _appendFetchLog(String message) {
@@ -992,6 +1010,7 @@ class VideoProvider extends ChangeNotifier {
     if (_fetchLogs.length > 30) {
       _fetchLogs.removeRange(0, _fetchLogs.length - 30);
     }
+    _cachedFetchLogs = null;
   }
 
   String _cleanErrorMessage(String raw) {
@@ -1009,6 +1028,10 @@ class VideoProvider extends ChangeNotifier {
   }
 
   void selectResolution(ResolutionOption resolution) {
+    if (identical(_selectedResolution, resolution) &&
+        _selectedVideoFormatOverride == null) {
+      return;
+    }
     _selectedResolution = resolution;
     _selectedVideoFormatOverride =
         null; // Reset specific override when changing resolution
@@ -1016,12 +1039,8 @@ class VideoProvider extends ChangeNotifier {
   }
 
   void setSelectedVideoFormat(FormatInfo format) {
+    if (identical(_selectedVideoFormatOverride, format)) return;
     _selectedVideoFormatOverride = format;
-    // We should also theoretically update selectedResolution if the height mismatch?
-    // But UI usually only shows formats for current resolution.
-    // However, if we did, we would find the matching ResolutionOption.
-    // For now, assume format belongs to current resolution.
-
     notifyListeners();
   }
 
@@ -1035,6 +1054,7 @@ class VideoProvider extends ChangeNotifier {
   }
 
   void setSelectedAudioMergeStream(FormatInfo format) {
+    if (identical(_selectedAudioMergeStream, format)) return;
     _selectedAudioMergeStream = format;
     if (format.hasAudio && !format.hasVideo) {
       _selectedAudioQuality = format.audioQualityTier;
@@ -1043,6 +1063,9 @@ class VideoProvider extends ChangeNotifier {
   }
 
   void setAudioQuality(AudioQuality quality) {
+    if (_selectedAudioQuality == quality && _selectedAudioMergeStream != null) {
+      return;
+    }
     _selectedAudioQuality = quality;
     if (_videoInfo != null) {
       final bestForQuality = _videoInfo!.getBestAudioForQuality(quality);
@@ -1057,6 +1080,9 @@ class VideoProvider extends ChangeNotifier {
     bool value, {
     String preferredLanguageCode = 'auto',
   }) {
+    if (_subtitlesEnabled == value && (!value || _selectedSubtitles.isNotEmpty)) {
+      return;
+    }
     _subtitlesEnabled = value;
 
     if (!value) {
@@ -1117,14 +1143,13 @@ class VideoProvider extends ChangeNotifier {
   }
 
   void setEmbedSubtitles(bool value) {
-    if (value && _selectedSubtitles.isEmpty) {
-      _embedSubtitles = false;
-    } else {
-      _embedSubtitles = value;
-      if (value) {
-        _subtitlesEnabled = true;
-      }
+    final nextEmbed = (value && _selectedSubtitles.isEmpty) ? false : value;
+    final nextSubEnabled = nextEmbed ? true : _subtitlesEnabled;
+    if (_embedSubtitles == nextEmbed && _subtitlesEnabled == nextSubEnabled) {
+      return;
     }
+    _embedSubtitles = nextEmbed;
+    _subtitlesEnabled = nextSubEnabled;
     notifyListeners();
   }
 
@@ -1172,6 +1197,8 @@ class VideoProvider extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _trailingStatusTimer?.cancel();
+    _trailingStatusTimer = null;
     if (_ownsFastMetadataService) {
       _fastMetadataService.dispose();
     }

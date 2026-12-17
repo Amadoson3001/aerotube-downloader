@@ -139,12 +139,14 @@ class StatusPill extends StatelessWidget {
     if (leadingWidget == null && icon != null) {
       leadingWidget = Icon(icon, size: 14, color: typeColor);
     } else if (leadingWidget == null && showSpinner) {
-      leadingWidget = SizedBox(
-        width: 12,
-        height: 12,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          valueColor: AlwaysStoppedAnimation<Color>(typeColor),
+      leadingWidget = RepaintBoundary(
+        child: SizedBox(
+          width: 12,
+          height: 12,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            valueColor: AlwaysStoppedAnimation<Color>(typeColor),
+          ),
         ),
       );
     } else if (leadingWidget == null && showDot) {

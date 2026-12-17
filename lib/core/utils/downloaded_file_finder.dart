@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:path/path.dart' as p;
 
 import '../../models/download_item.dart';
 
@@ -15,6 +16,9 @@ const _mediaExtensions = {
   '.flac',
 };
 
+final RegExp _downloadIdPattern = RegExp(r'^(.*)_(\d+)_(\d+)$');
+final RegExp _forbiddenFilenameChars = RegExp(r'[<>:"/\\|?*]');
+
 /// Download ids are `videoId_microseconds_counter`. The saved name only
 /// contains `[videoId]`, so matching the full id never hits.
 String? videoIdForFileMatch(DownloadItem item) {
@@ -26,7 +30,7 @@ String? videoIdForFileMatch(DownloadItem item) {
     final fromPath = parsed.pathSegments.isNotEmpty ? parsed.pathSegments.first : '';
     if (fromPath.isNotEmpty) return fromPath;
   }
-  final match = RegExp(r'^(.*)_(\d+)_(\d+)$').firstMatch(item.id);
+  final match = _downloadIdPattern.firstMatch(item.id);
   final fromId = match?.group(1);
   if (fromId != null && fromId.isNotEmpty) return fromId;
   return item.id;
@@ -34,7 +38,7 @@ String? videoIdForFileMatch(DownloadItem item) {
 
 /// yt-dlp `--windows-filenames` replaces NTFS-forbidden characters with `_`.
 String filenameToken(String value) {
-  return value.toLowerCase().replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
+  return value.toLowerCase().replaceAll(_forbiddenFilenameChars, '_');
 }
 
 Future<File?> findDownloadedFile(DownloadItem item) async {
@@ -43,13 +47,14 @@ Future<File?> findDownloadedFile(DownloadItem item) async {
 
   final videoId = videoIdForFileMatch(item);
   final idToken = videoId == null ? '' : filenameToken(videoId);
+  final bracketedIdToken = idToken.isEmpty ? '' : '[$idToken]';
   final titleWords = item.title
       .split(' ')
       .where((word) => word.trim().isNotEmpty)
       .take(4)
       .map(filenameToken)
       .where((word) => word.isNotEmpty)
-      .toList();
+      .toList(growable: false);
 
   final List<File> idMatches = [];
   final List<File> titleMatches = [];
@@ -57,15 +62,13 @@ Future<File?> findDownloadedFile(DownloadItem item) async {
   try {
     await for (final entity in dir.list(followLinks: false)) {
       if (entity is! File) continue;
-      final path = entity.path.toLowerCase();
-      if (!_mediaExtensions.any(path.endsWith)) continue;
+      final ext = p.extension(entity.path).toLowerCase();
+      if (!_mediaExtensions.contains(ext)) continue;
 
-      final filename = entity.uri.pathSegments.isNotEmpty
-          ? filenameToken(entity.uri.pathSegments.last)
-          : filenameToken(entity.path);
+      final filename = filenameToken(p.basename(entity.path));
 
       final idHit = idToken.isNotEmpty &&
-          (filename.contains('[$idToken]') || filename.contains(idToken));
+          (filename.contains(bracketedIdToken) || filename.contains(idToken));
       if (idHit) {
         idMatches.add(entity);
         continue;
@@ -87,22 +90,32 @@ Future<File?> findDownloadedFile(DownloadItem item) async {
 
 Future<File> _newest(List<File> files) async {
   if (files.length == 1) return files.first;
-  final modTimes = <File, DateTime>{};
-  await Future.wait(files.map((f) async {
-    try {
-      modTimes[f] = await f.lastModified();
-    } catch (_) {
-      try {
-        modTimes[f] = (await f.stat()).modified;
-      } catch (_) {
-        modTimes[f] = DateTime.fromMillisecondsSinceEpoch(0);
+  File best = files.first;
+  int bestMs = -1;
+  // Batch stat calls to avoid flooding the OS thread pool on large match sets.
+  const batchSize = 16;
+  for (int i = 0; i < files.length; i += batchSize) {
+    final end = (i + batchSize < files.length) ? i + batchSize : files.length;
+    final batch = files.sublist(i, end);
+    final times = await Future.wait(
+      batch.map((f) async {
+        try {
+          return (await f.lastModified()).millisecondsSinceEpoch;
+        } catch (_) {
+          try {
+            return (await f.stat()).modified.millisecondsSinceEpoch;
+          } catch (_) {
+            return 0;
+          }
+        }
+      }),
+    );
+    for (int j = 0; j < batch.length; j++) {
+      if (times[j] > bestMs) {
+        bestMs = times[j];
+        best = batch[j];
       }
     }
-  }));
-  files.sort(
-    (a, b) => modTimes[b]!.millisecondsSinceEpoch.compareTo(
-      modTimes[a]!.millisecondsSinceEpoch,
-    ),
-  );
-  return files.first;
+  }
+  return best;
 }

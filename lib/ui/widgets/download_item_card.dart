@@ -66,12 +66,28 @@ class DownloadItemCard extends StatefulWidget {
 
 class _DownloadItemCardState extends State<DownloadItemCard>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _popController;
-  late final Animation<double> _popScale;
+  static const List<String> _months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
 
-  @override
-  void initState() {
-    super.initState();
+  // Lazily allocated only for active cards — history cards never play the
+  // completion pop animation, saving 1 AnimationController + Transform layer per card.
+  AnimationController? _popController;
+  Animation<double>? _popScale;
+
+  void _ensurePopAnimation() {
+    if (_popController != null) return;
     _popController = AnimationController(
       vsync: this,
       duration: AppMotion.medium,
@@ -88,28 +104,38 @@ class _DownloadItemCardState extends State<DownloadItemCard>
             .chain(CurveTween(curve: AppMotion.decelerate)),
         weight: 60,
       ),
-    ]).animate(_popController);
+    ]).animate(_popController!);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.isHistory) {
+      _ensurePopAnimation();
+    }
   }
 
   @override
   void didUpdateWidget(covariant DownloadItemCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.item.status != DownloadStatus.completed &&
+    if (!widget.isHistory &&
+        oldWidget.item.status != DownloadStatus.completed &&
         widget.item.status == DownloadStatus.completed) {
       if (PlatformUtils.isAndroid) {
         HapticFeedback.lightImpact();
       }
       final dur = readAppMotionDuration(context, AppMotion.medium);
       if (dur > Duration.zero) {
-        _popController.duration = dur;
-        _popController.forward(from: 0.0);
+        _ensurePopAnimation();
+        _popController!.duration = dur;
+        _popController!.forward(from: 0.0);
       }
     }
   }
 
   @override
   void dispose() {
-    _popController.dispose();
+    _popController?.dispose();
     super.dispose();
   }
 
@@ -302,7 +328,9 @@ class _DownloadItemCardState extends State<DownloadItemCard>
         ? _buildHistoryCard(context)
         : _buildActiveCard(context);
 
-    return ScaleTransition(scale: _popScale, child: card);
+    final popScale = _popScale;
+    if (popScale == null) return card;
+    return ScaleTransition(scale: popScale, child: card);
   }
 
   // ==========================================
@@ -887,20 +915,6 @@ class _DownloadItemCardState extends State<DownloadItemCard>
         (now.day - date.day == 1 && date.month == now.month)) {
       return 'Yesterday';
     }
-    final months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    return '${months[date.month - 1]} ${date.day}';
+    return '${_months[date.month - 1]} ${date.day}';
   }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/ffmpeg/ffmpeg_tool_service.dart';
 import '../services/ytdlp/ytdlp_tool_service.dart';
@@ -98,7 +99,10 @@ class ToolUpdateProvider extends ChangeNotifier {
   DateTime? _lastYtdlpCheck;
   DateTime? _lastFfmpegCheck;
   static const _debounceWindow = Duration(seconds: 60);
+  static const _startupAutoCheckCooldown = Duration(hours: 6);
+  static const _prefLastToolUpdateCheckKey = 'last_tool_update_check';
   DateTime? _lastCheckAll;
+  Timer? _autoCheckTimer;
 
   bool _isDisposed = false;
 
@@ -121,21 +125,24 @@ class ToolUpdateProvider extends ChangeNotifier {
   bool get isAnyBusy => _ytdlpState.isBusy || _ffmpegState.isBusy;
 
   /// Initialize and check tool availability
-  /// Now lazy-loads update checks to avoid blocking cold boot
+  /// Deferred past first frame to avoid cold-boot contention.
   Future<void> init() async {
     _logger.info(
       'Initializing ToolUpdateProvider',
       component: 'ToolUpdateProvider',
     );
 
-    // Don't block - just schedule background work
-    _checkAvailabilityAsync();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_isDisposed) return;
+      unawaited(_checkAvailabilityAsync());
+    });
   }
 
-  /// Async version that doesn't block - called on app start
+  /// Async version that doesn't block - called after first frame
   Future<void> _checkAvailabilityAsync() async {
     // Run availability check in background
     await _checkAvailability();
+    if (_isDisposed) return;
 
     // Auto-install yt-dlp on first launch or if missing (Android & Desktop)
     if (!_ytdlpState.isAvailable) {
@@ -144,17 +151,42 @@ class ToolUpdateProvider extends ChangeNotifier {
         component: 'ToolUpdateProvider',
       );
       await installYtdlp();
+      if (_isDisposed) return;
     }
 
-    // Auto-check for updates if enabled - defer to after app is interactive
-    // and yield to any active interactive metadata fetch.
+    // Auto-check for updates if enabled - respect a 6-hour persistent cooldown
+    // so launching the app repeatedly doesn't hit GitHub API every time.
     if (autoCheckEnabled) {
-      Future.delayed(const Duration(seconds: 3), () async {
+      _autoCheckTimer?.cancel();
+      _autoCheckTimer = Timer(const Duration(seconds: 3), () async {
         if (_isDisposed) return;
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final lastMs = prefs.getInt(_prefLastToolUpdateCheckKey);
+          if (lastMs != null) {
+            final last = DateTime.fromMillisecondsSinceEpoch(lastMs);
+            if (DateTime.now().difference(last) < _startupAutoCheckCooldown) {
+              _logger.debug(
+                'Skipping startup tool update check (within 6h cooldown)',
+                component: 'ToolUpdateProvider',
+              );
+              return;
+            }
+          }
+        } catch (_) {}
+
         await FetchPriority.waitForIdle();
         if (_isDisposed) return;
         unawaited(
-          checkAllForUpdates(force: true).catchError((Object e, StackTrace st) {
+          checkAllForUpdates(force: false).then((_) async {
+            try {
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setInt(
+                _prefLastToolUpdateCheckKey,
+                DateTime.now().millisecondsSinceEpoch,
+              );
+            } catch (_) {}
+          }).catchError((Object e, StackTrace st) {
             _logger.warning(
               'Auto check for updates failed: $e',
               component: 'ToolUpdateProvider',
@@ -167,43 +199,44 @@ class ToolUpdateProvider extends ChangeNotifier {
 
 
 
-  /// Check availability of both tools - now runs async without blocking
+  /// Check availability of both tools concurrently without blocking.
   Future<void> _checkAvailability() async {
-    // Ensure the path to the managed binary has been resolved before probing.
-    // initialize() is a no-op when already done, so this is cheap after boot.
-    try {
-      await _ytdlpService.initialize();
-    } catch (e) {
-      _logger.warning(
-        'Could not initialize yt-dlp: $e',
-        component: 'ToolUpdateProvider',
-      );
-    }
-
-    // Check yt-dlp
-    final ytdlpAvailable = await _ytdlpService.isAvailable();
-    final ytdlpVersion = await _ytdlpService.getVersion();
-
-    _ytdlpState = _ytdlpState.copyWith(
-      isAvailable: ytdlpAvailable,
-      currentVersion: ytdlpVersion,
-    );
-
-    // Check FFmpeg
-    try {
-      await _ffmpegService.initialize();
-      final ffmpegVersion = await _ffmpegService.getVersion();
-
-      _ffmpegState = _ffmpegState.copyWith(
-        isAvailable: _ffmpegService.isAvailable,
-        currentVersion: ffmpegVersion,
-      );
-    } catch (e) {
-      _logger.warning(
-        'Could not initialize FFmpeg: $e',
-        component: 'ToolUpdateProvider',
-      );
-    }
+    await Future.wait([
+      () async {
+        try {
+          await _ytdlpService.initialize();
+          final ytdlpAvailable = await _ytdlpService.isAvailable();
+          final ytdlpVersion =
+              ytdlpAvailable ? await _ytdlpService.getVersion() : null;
+          _ytdlpState = _ytdlpState.copyWith(
+            isAvailable: ytdlpAvailable,
+            currentVersion: ytdlpVersion,
+          );
+        } catch (e) {
+          _logger.warning(
+            'Could not initialize yt-dlp: $e',
+            component: 'ToolUpdateProvider',
+          );
+        }
+      }(),
+      () async {
+        try {
+          await _ffmpegService.initialize();
+          final ffmpegVersion = _ffmpegService.isAvailable
+              ? await _ffmpegService.getVersion()
+              : null;
+          _ffmpegState = _ffmpegState.copyWith(
+            isAvailable: _ffmpegService.isAvailable,
+            currentVersion: ffmpegVersion,
+          );
+        } catch (e) {
+          _logger.warning(
+            'Could not initialize FFmpeg: $e',
+            component: 'ToolUpdateProvider',
+          );
+        }
+      }(),
+    ]);
 
     // Always notify – UI needs to know "not found" state too (conditional was hiding errors)
     notifyListeners();
@@ -546,7 +579,7 @@ class ToolUpdateProvider extends ChangeNotifier {
 
       if (success) {
         await _settingsProvider.checkToolsAvailability();
-        final installedVersion = await _ytdlpService.getVersion();
+        final installedVersion = _settingsProvider.ytdlpVersion;
         final latestVersion =
             _ytdlpState.latestVersion ?? await _ytdlpService.getLatestVersion();
         final resolvedVersion = installedVersion ?? latestVersion;
@@ -718,10 +751,11 @@ class ToolUpdateProvider extends ChangeNotifier {
       if (myGen != _ffmpegOpGen || _isDisposed) return false;
 
       if (success) {
-        await _checkAvailability();
         await _settingsProvider.checkToolsAvailability();
         _ffmpegState = _ffmpegState.copyWith(
           status: ToolUpdateStatus.upToDate,
+          isAvailable: _settingsProvider.isFfmpegAvailable,
+          currentVersion: _settingsProvider.ffmpegVersion ?? _ffmpegState.currentVersion,
           progress: 1.0,
           statusMessage: 'Installation complete!',
         );
@@ -759,6 +793,7 @@ class ToolUpdateProvider extends ChangeNotifier {
   Future<bool> installYtdlp() async {
     if (_ytdlpState.isBusy) return false;
 
+    final myGen = ++_ytdlpOpGen;
     _ytdlpCancelToken = false;
     _ytdlpState = _ytdlpState.copyWith(
       status: ToolUpdateStatus.downloading,
@@ -769,53 +804,33 @@ class ToolUpdateProvider extends ChangeNotifier {
 
     try {
       String? lastStatusMessage;
-      final bool installSucceeded;
+      final downloadUrl = PlatformUtils.isAndroid
+          ? AppConstants.ytdlpAndroidDownloadUrl
+          : AppConstants.ytdlpWindowsDownloadUrl;
 
-      if (PlatformUtils.isAndroid) {
-        final downloadUrl = AppConstants.ytdlpAndroidDownloadUrl;
-
-        installSucceeded = await _ytdlpService.downloadAndInstallUpdate(
-          downloadUrl,
-          onProgress: (progress) {
-            final now = DateTime.now();
-            if (now.difference(_lastYtdlpNotify).inMilliseconds >=
-                _progressThrottleMs) {
-              _lastYtdlpNotify = now;
-              _ytdlpState = _ytdlpState.copyWith(progress: progress);
-              notifyListeners();
-            }
-          },
-          onStatus: (status) {
-            lastStatusMessage = status;
-            _lastYtdlpNotify = DateTime.now();
-            _ytdlpState = _ytdlpState.copyWith(statusMessage: status);
+      final installSucceeded = await _ytdlpService.downloadAndInstallUpdate(
+        downloadUrl,
+        onProgress: (progress) {
+          if (myGen != _ytdlpOpGen || _isDisposed) return;
+          final now = DateTime.now();
+          if (now.difference(_lastYtdlpNotify).inMilliseconds >=
+              _progressThrottleMs) {
+            _lastYtdlpNotify = now;
+            _ytdlpState = _ytdlpState.copyWith(progress: progress);
             notifyListeners();
-          },
-          isCancelled: () => _ytdlpCancelToken,
-        );
-      } else {
-        const downloadUrl = AppConstants.ytdlpWindowsDownloadUrl;
+          }
+        },
+        onStatus: (status) {
+          if (myGen != _ytdlpOpGen || _isDisposed) return;
+          lastStatusMessage = status;
+          _lastYtdlpNotify = DateTime.now();
+          _ytdlpState = _ytdlpState.copyWith(statusMessage: status);
+          notifyListeners();
+        },
+        isCancelled: () => _ytdlpCancelToken || myGen != _ytdlpOpGen,
+      );
 
-        installSucceeded = await _ytdlpService.downloadAndInstallUpdate(
-          downloadUrl,
-          onProgress: (progress) {
-            final now = DateTime.now();
-            if (now.difference(_lastYtdlpNotify).inMilliseconds >=
-                _progressThrottleMs) {
-              _lastYtdlpNotify = now;
-              _ytdlpState = _ytdlpState.copyWith(progress: progress);
-              notifyListeners();
-            }
-          },
-          onStatus: (status) {
-            lastStatusMessage = status;
-            _lastYtdlpNotify = DateTime.now();
-            _ytdlpState = _ytdlpState.copyWith(statusMessage: status);
-            notifyListeners();
-          },
-          isCancelled: () => _ytdlpCancelToken,
-        );
-      }
+      if (myGen != _ytdlpOpGen || _isDisposed) return false;
 
       if (!installSucceeded) {
         if (_ytdlpCancelToken) {
@@ -835,22 +850,17 @@ class ToolUpdateProvider extends ChangeNotifier {
         return false;
       }
 
-      // Transition out of downloading so checkYtdlpForUpdate does not skip on isBusy.
-      _ytdlpState = _ytdlpState.copyWith(status: ToolUpdateStatus.idle);
-      // Refresh status (force to bypass debounce after fresh install)
-      await checkYtdlpForUpdate(force: true);
+      // Single availability probe instead of 4 sequential probes.
+      await _settingsProvider.checkToolsAvailability();
+      if (myGen != _ytdlpOpGen || _isDisposed) return false;
 
-      // Check if it's now available
-      final isAvailable = await _ytdlpService.isAvailable();
-
-      if (isAvailable) {
-        await _settingsProvider.checkToolsAvailability();
+      if (_settingsProvider.isYtdlpAvailable) {
         _ytdlpState = _ytdlpState.copyWith(
           status: ToolUpdateStatus.upToDate,
           progress: 1.0,
           statusMessage: 'Installation complete!',
           isAvailable: true,
-          currentVersion: await _ytdlpService.getVersion(),
+          currentVersion: _settingsProvider.ytdlpVersion,
         );
         _logger.showUserLog('yt-dlp installed successfully');
         return true;
@@ -858,13 +868,16 @@ class ToolUpdateProvider extends ChangeNotifier {
         throw Exception('Installation verification failed');
       }
     } catch (e) {
+      if (myGen != _ytdlpOpGen || _isDisposed) return false;
       _ytdlpState = _ytdlpState.copyWith(
         status: ToolUpdateStatus.error,
         errorMessage: 'Installation failed: $e',
       );
       return false;
     } finally {
-      notifyListeners();
+      if (myGen == _ytdlpOpGen && !_isDisposed) {
+        notifyListeners();
+      }
     }
   }
 
@@ -919,6 +932,8 @@ class ToolUpdateProvider extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _autoCheckTimer?.cancel();
+    _autoCheckTimer = null;
     super.dispose();
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
@@ -19,6 +20,9 @@ class LogEntry {
   final dynamic error;
   final StackTrace? stackTrace;
   final bool sanitizeUrls;
+
+  String? _cachedSanitized;
+  String? _cachedUnsanitized;
 
   LogEntry({
     required this.timestamp,
@@ -55,12 +59,20 @@ class LogEntry {
   String toString() => toStringWithSanitization(sanitizeUrls);
 
   /// Renders this entry, optionally forcing sanitization on regardless of the
-  /// per-entry [sanitizeUrls] flag.
+  /// per-entry [sanitizeUrls] flag. Results are memoized per entry so debug
+  /// console printing, file writes, and log exports never re-sanitize.
   ///
   /// Exported logs (which leave the device) must always be sanitized — the
   /// user toggle only governs in-memory/live logging — so the export path
   /// passes [forceSanitize] = true (M4).
   String toStringWithSanitization(bool shouldSanitize) {
+    if (shouldSanitize) {
+      final cached = _cachedSanitized;
+      if (cached != null) return cached;
+    } else {
+      final cached = _cachedUnsanitized;
+      if (cached != null) return cached;
+    }
     final buffer = StringBuffer();
     buffer.write('[$formattedTimestamp] $levelEmoji ');
     if (component != null) buffer.write('[$component] ');
@@ -72,7 +84,13 @@ class LogEntry {
       );
     }
     if (stackTrace != null) buffer.write('\n  Stack: $stackTrace');
-    return buffer.toString();
+    final rendered = buffer.toString();
+    if (shouldSanitize) {
+      _cachedSanitized = rendered;
+    } else {
+      _cachedUnsanitized = rendered;
+    }
+    return rendered;
   }
 }
 
@@ -113,14 +131,19 @@ class LoggingService {
     return rand.substring(rand.length > 6 ? rand.length - 6 : 0);
   }
 
-  // Dev logs
-  final List<LogEntry> _devLogs = [];
+  // Dev logs (Queue for O(1) eviction instead of O(N) List.removeAt(0))
+  final Queue<LogEntry> _devLogs = Queue<LogEntry>();
+  List<LogEntry>? _devLogsSnapshot;
   final _devLogsController = StreamController<List<LogEntry>>.broadcast();
+  Timer? _devLogsEmitTimer;
   Stream<List<LogEntry>> get devLogsStream => _devLogsController.stream;
-  List<LogEntry> get devLogs => List.unmodifiable(_devLogs);
+  List<LogEntry> get devLogs =>
+      _devLogsSnapshot ??= List<LogEntry>.unmodifiable(_devLogs);
 
   // User logs (temporary, auto-dismiss)
   final List<UserLogEntry> _userLogs = [];
+  final Map<String, Timer> _userLogTimers = {};
+  int _userLogCounter = 0;
   final _userLogsController = StreamController<List<UserLogEntry>>.broadcast();
   Stream<List<UserLogEntry>> get userLogsStream => _userLogsController.stream;
   List<UserLogEntry> get userLogs => List.unmodifiable(_userLogs);
@@ -134,9 +157,12 @@ class LoggingService {
   static const int _maxRotatedFiles = 3;
 
   bool _isInitialized = false;
+  Future<void>? _initFuture;
   bool _loggingEnabled = true;
   bool _sanitizeUrls = true;
   late File _logFile;
+  Timer? _cleanupTimer;
+  static const int _maxPreInitBufferBytes = 65536;
 
   // Buffered, serialized file writes to avoid per-log-line disk I/O and stat() calls.
   final StringBuffer _pendingFileWrites = StringBuffer();
@@ -181,34 +207,55 @@ class LoggingService {
   final _progressController = StreamController<Map<String, double>>.broadcast();
   Stream<Map<String, double>> get progressStream => _progressController.stream;
 
-  Future<void> init() async {
-    if (_isInitialized) return;
+  Future<void> init({SharedPreferences? prefs}) {
+    if (_isInitialized) return Future<void>.value();
+    return _initFuture ??= _initInternal(prefs: prefs);
+  }
 
+  Future<void> _initInternal({SharedPreferences? prefs}) async {
     try {
-      final appDir = await getApplicationSupportDirectory();
+      final results = await Future.wait<dynamic>([
+        getApplicationSupportDirectory(),
+        prefs != null
+            ? Future<SharedPreferences>.value(prefs)
+            : SharedPreferences.getInstance(),
+      ]);
+      final appDir = results[0] as Directory;
+      final resolvedPrefs = results[1] as SharedPreferences;
+
       final logDir = Directory(p.join(appDir.path, 'logs'));
       if (!await logDir.exists()) {
         await logDir.create(recursive: true);
       }
 
       _logFile = File(p.join(logDir.path, 'app.log'));
+      _loggingEnabled = resolvedPrefs.getBool(AppConstants.prefEnableLogging) ??
+          resolvedPrefs.getBool('logging_enabled') ??
+          true;
+      _sanitizeUrls = resolvedPrefs.getBool(AppConstants.prefSanitizeUrls) ??
+          resolvedPrefs.getBool('sanitize_urls') ??
+          true;
       _isInitialized = true;
 
-      final prefs = await SharedPreferences.getInstance();
-      _loggingEnabled = prefs.getBool(AppConstants.prefEnableLogging) ??
-          prefs.getBool('logging_enabled') ??
-          true;
-      _sanitizeUrls = prefs.getBool(AppConstants.prefSanitizeUrls) ??
-          prefs.getBool('sanitize_urls') ??
-          true;
+      if (!_loggingEnabled) {
+        _pendingFileWrites.clear();
+      } else if (_pendingFileWrites.isNotEmpty) {
+        unawaited(flush());
+      }
 
-      unawaited(cleanupOldLogs(maxAgeDays: 7));
+      // Defer log directory rotation scan until after cold start settles.
+      _cleanupTimer?.cancel();
+      _cleanupTimer = Timer(const Duration(seconds: 5), () {
+        _cleanupTimer = null;
+        unawaited(cleanupOldLogs(maxAgeDays: 7));
+      });
 
       info(
         'LoggingService initialized (session $sessionId)',
         component: 'LoggingService',
       );
     } catch (e) {
+      _initFuture = null;
       debugPrint('Failed to initialize LoggingService: $e');
     }
   }
@@ -345,22 +392,38 @@ class LoggingService {
     // In-memory store and file write respect the user toggle
     if (!_loggingEnabled) return;
 
-    _devLogs.add(entry);
+    _devLogs.addLast(entry);
     if (_devLogs.length > _maxDevLogs) {
-      _devLogs.removeAt(0);
+      _devLogs.removeFirst();
     }
-    if (_devLogsController.hasListener) {
-      _devLogsController.add(List.unmodifiable(_devLogs));
+    _devLogsSnapshot = null;
+    if (_devLogsController.hasListener && _devLogsEmitTimer == null) {
+      // Coalesce burst log writes (e.g. yt-dlp stderr chunks) so listeners
+      // don't copy 1,000 LogEntry objects on every single log line.
+      _devLogsEmitTimer = Timer(const Duration(milliseconds: 100), () {
+        _devLogsEmitTimer = null;
+        if (!_devLogsController.isClosed && _devLogsController.hasListener) {
+          _devLogsController.add(devLogs);
+        }
+      });
     }
 
     _enqueueFileWrite(entry, immediate: level == LogLevel.error);
   }
 
   void _enqueueFileWrite(LogEntry entry, {bool immediate = false}) {
-    if (!_isInitialized || !_loggingEnabled) return;
+    if (!_loggingEnabled) return;
     // The on-disk log file is always sanitized, regardless of the in-memory
     // toggle — anything written to disk is an export/leak surface (M4).
     final line = '${entry.toStringWithSanitization(true)}\n';
+    if (!_isInitialized) {
+      // Buffer early startup logs in memory until post-frame init() opens the
+      // log file, bounded so tests that never call init() cannot grow memory.
+      if (_pendingFileWrites.length + line.length <= _maxPreInitBufferBytes) {
+        _pendingFileWrites.write(line);
+      }
+      return;
+    }
     _pendingFileWrites.write(line);
 
     if (immediate || _pendingFileWrites.length >= _flushThresholdBytes) {
@@ -406,8 +469,8 @@ class LoggingService {
   /// Returns the last [limit] log entries, newest last. Used by bug reports.
   List<LogEntry> recentEntries({int limit = 80}) {
     if (_devLogs.isEmpty) return const [];
-    final start = _devLogs.length > limit ? _devLogs.length - limit : 0;
-    return _devLogs.sublist(start);
+    final skipCount = _devLogs.length > limit ? _devLogs.length - limit : 0;
+    return _devLogs.skip(skipCount).toList(growable: false);
   }
 
   /// Returns recent error entries (with stack traces when present).
@@ -476,13 +539,15 @@ class LoggingService {
 
       final cutoffDate = DateTime.now().subtract(Duration(days: maxAgeDays));
 
-      for (final file in logFiles) {
-        final stat = await file.stat();
-        if (stat.modified.isBefore(cutoffDate)) {
-          await file.delete();
-          debugPrint('Deleted old log file: ${file.path}');
-        }
-      }
+      await Future.wait(logFiles.map((file) async {
+        try {
+          final stat = await file.stat();
+          if (stat.modified.isBefore(cutoffDate)) {
+            await file.delete();
+            debugPrint('Deleted old log file: ${file.path}');
+          }
+        } catch (_) {}
+      }));
     } catch (e) {
       debugPrint('Failed to cleanup old logs: $e');
     }
@@ -495,9 +560,10 @@ class LoggingService {
     bool isWarning = false,
     Duration? autoDismissDuration,
   }) {
+    final now = DateTime.now();
     final entry = UserLogEntry(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
-      timestamp: DateTime.now(),
+      id: '${now.millisecondsSinceEpoch}_${++_userLogCounter}',
+      timestamp: now,
       message: message,
       isError: isError,
       isWarning: isWarning,
@@ -508,13 +574,17 @@ class LoggingService {
 
     _userLogs.add(entry);
     if (_userLogs.length > _maxUserLogs) {
-      _userLogs.removeAt(0);
+      final evicted = _userLogs.removeAt(0);
+      _userLogTimers.remove(evicted.id)?.cancel();
     }
-    _userLogsController.add(List.unmodifiable(_userLogs));
+    if (!_userLogsController.isClosed) {
+      _userLogsController.add(List.unmodifiable(_userLogs));
+    }
 
     // Auto-dismiss after duration
     if (entry.shouldAutoDismiss) {
-      Timer(entry.autoDismissDuration!, () {
+      _userLogTimers[entry.id] = Timer(entry.autoDismissDuration!, () {
+        _userLogTimers.remove(entry.id);
         dismissUserLog(entry.id);
       });
     }
@@ -531,14 +601,25 @@ class LoggingService {
 
   /// Dismiss a specific user log
   void dismissUserLog(String id) {
+    _userLogTimers.remove(id)?.cancel();
+    final before = _userLogs.length;
     _userLogs.removeWhere((log) => log.id == id);
-    _userLogsController.add(List.unmodifiable(_userLogs));
+    if (_userLogs.length != before && !_userLogsController.isClosed) {
+      _userLogsController.add(List.unmodifiable(_userLogs));
+    }
   }
 
   /// Clear all user logs
   void clearUserLogs() {
+    for (final timer in _userLogTimers.values) {
+      timer.cancel();
+    }
+    _userLogTimers.clear();
+    if (_userLogs.isEmpty) return;
     _userLogs.clear();
-    _userLogsController.add([]);
+    if (!_userLogsController.isClosed) {
+      _userLogsController.add(const []);
+    }
   }
 
   /// Update download progress
@@ -574,7 +655,12 @@ class LoggingService {
   /// Clear all dev logs
   void clearDevLogs() {
     _devLogs.clear();
-    _devLogsController.add([]);
+    _devLogsSnapshot = const [];
+    _devLogsEmitTimer?.cancel();
+    _devLogsEmitTimer = null;
+    if (!_devLogsController.isClosed) {
+      _devLogsController.add(const []);
+    }
   }
 
   /// Export logs to a string.
@@ -652,8 +738,16 @@ class LoggingService {
 
   /// Dispose resources
   void dispose() {
+    _cleanupTimer?.cancel();
+    _cleanupTimer = null;
     _flushTimer?.cancel();
     _flushTimer = null;
+    _devLogsEmitTimer?.cancel();
+    _devLogsEmitTimer = null;
+    for (final timer in _userLogTimers.values) {
+      timer.cancel();
+    }
+    _userLogTimers.clear();
     unawaited(flush());
     _devLogsController.close();
     _userLogsController.close();

@@ -48,6 +48,8 @@ class UpdateService {
       MethodChannel('com.aerotube.youtube_downloader/file_provider');
 
   final CertificatePinningService _certPinningService = CertificatePinningService();
+  static final RegExp _safeFileNameRegex = RegExp(r'[^A-Za-z0-9._-]');
+  static String? _cachedDeviceAbi;
 
   // ── Rate-limit friendly cache / throttle ──────────────────────────────────
   UpdateInfo? _cachedResult;
@@ -78,14 +80,16 @@ class UpdateService {
 
   // ── ABI detection ─────────────────────────────────────────────────────────
 
-  /// Returns the primary ABI of the device, e.g. "arm64-v8a".
+  /// Returns the primary ABI of the device, e.g. "arm64-v8a" (cached statically).
   /// Falls back to empty string on non-Android or on error.
   Future<String> getDeviceAbi() async {
     if (!PlatformUtils.isAndroid) return '';
+    final cached = _cachedDeviceAbi;
+    if (cached != null) return cached;
     try {
       final String? abi =
           await _fileProviderChannel.invokeMethod<String>('getDeviceAbi');
-      return abi ?? '';
+      return _cachedDeviceAbi = abi ?? '';
     } catch (_) {
       // Channel doesn't have the method yet → graceful fallback
       return '';
@@ -309,17 +313,15 @@ class UpdateService {
       );
     }
 
+    HttpClient? client;
     try {
-      final client = _certPinningService.createPinnedHttpClient();
+      client = _certPinningService.createPinnedHttpClient();
       final result = await tryFetch(client);
       // Cache result
       _cachedResult = result;
       _cachedForVersion = currentVersion;
       _cacheTime = DateTime.now();
       _hasCache = true;
-      try {
-        client.close(force: true);
-      } catch (_) {}
       return result;
     } catch (e) {
       // Rate limit -> return cached if available, don't fallback with same request
@@ -349,10 +351,8 @@ class UpdateService {
         _cachedForVersion = currentVersion;
         _cacheTime = DateTime.now();
         _hasCache = true;
-        fallback.close(force: true);
         return result;
       } catch (e2) {
-        fallback?.close(force: true);
         if (_isRateLimitError(e2)) {
           if (_hasCache &&
               _cachedForVersion == currentVersion &&
@@ -366,7 +366,11 @@ class UpdateService {
           throw Exception('Failed to check for updates (rate limited): $e2');
         }
         throw Exception('Failed to check for updates: $e2');
+      } finally {
+        fallback?.close(force: true);
       }
+    } finally {
+      client?.close(force: true);
     }
   }
 
@@ -397,14 +401,15 @@ class UpdateService {
 
     final tempDir = await getTemporaryDirectory();
     final rawName = path.basename(initialUri.path);
-    final fileName = rawName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final fileName = rawName.replaceAll(_safeFileNameRegex, '_');
     final filePath = path.join(
       tempDir.path,
       fileName.isEmpty ? 'update.apk' : fileName,
     );
     final file = File(filePath);
     final sink = file.openWrite();
-    final client = _certPinningService.createPinnedHttpClient();
+    final client = _certPinningService.createPinnedHttpClient()
+      ..connectionTimeout = const Duration(seconds: 30);
 
     try {
       var currentUri = initialUri;
@@ -413,9 +418,11 @@ class UpdateService {
       var redirectCount = 0;
 
       while (true) {
-        final request = await client.getUrl(currentUri);
+        final request = await client
+            .getUrl(currentUri)
+            .timeout(const Duration(seconds: 30));
         request.followRedirects = false;
-        response = await request.close();
+        response = await request.close().timeout(const Duration(seconds: 30));
 
         if (response.isRedirect ||
             (response.statusCode >= 300 && response.statusCode < 400)) {
@@ -442,29 +449,53 @@ class UpdateService {
       }
 
       if (response.statusCode != 200) {
+        await response.drain<void>();
         throw Exception('Download failed: HTTP ${response.statusCode}');
       }
 
       final contentLength = response.contentLength;
       var received = 0;
+      var bufferedSinceFlush = 0;
+      var lastProgressMs = 0;
 
-      await for (final chunk in response) {
+      // Stream incremental SHA-256 while downloading — avoids loading 50-150 MB
+      // APK/installer into RAM and freezing the UI isolate at the end.
+      final verifyHash = expectedSha256 != null && expectedSha256.isNotEmpty;
+      Digest? computedDigest;
+      final hashOutput = verifyHash
+          ? _SingleDigestSink((d) => computedDigest = d)
+          : null;
+      final hashInput = verifyHash
+          ? sha256.startChunkedConversion(hashOutput!)
+          : null;
+
+      await for (final chunk in response.timeout(const Duration(seconds: 60))) {
         if (isCancelled?.call() == true) {
           throw Exception('Download cancelled');
         }
         sink.add(chunk);
+        hashInput?.add(chunk);
         received += chunk.length;
+        bufferedSinceFlush += chunk.length;
+        if (bufferedSinceFlush >= 512 * 1024) {
+          await sink.flush();
+          bufferedSinceFlush = 0;
+        }
         if (contentLength > 0) {
-          onProgress((received / contentLength).clamp(0.0, 1.0));
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastProgressMs >= 100 || received >= contentLength) {
+            lastProgressMs = nowMs;
+            onProgress((received / contentLength).clamp(0.0, 1.0));
+          }
         }
       }
 
       await sink.flush();
       await sink.close();
 
-      if (expectedSha256 != null && expectedSha256.isNotEmpty) {
-        final bytes = await file.readAsBytes();
-        final computed = sha256.convert(bytes).toString();
+      if (verifyHash) {
+        hashInput!.close();
+        final computed = computedDigest?.toString() ?? '';
         if (computed.toLowerCase() != expectedSha256.toLowerCase()) {
           await file.delete().catchError((_) => file);
           throw Exception(
@@ -610,4 +641,15 @@ class UpdateService {
     final info = await PackageInfo.fromPlatform();
     return info.version;
   }
+}
+
+class _SingleDigestSink implements Sink<Digest> {
+  final void Function(Digest) _onDigest;
+  _SingleDigestSink(this._onDigest);
+
+  @override
+  void add(Digest data) => _onDigest(data);
+
+  @override
+  void close() {}
 }

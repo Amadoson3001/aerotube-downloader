@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -56,16 +55,8 @@ void main() {
       final settingsService = SettingsService();
       final authService = services.authService;
 
-      // Batch all independent cold-start I/O in parallel
-      await Future.wait([
-        loggingService.init(),
-        Hive.initFlutter(),
-        settingsService.init(),
-        services.initializeAll(),
-      ]);
-
-      // Register Hive adapters BEFORE any box is opened (fix typeId 33 crash).
-      // Guarded so hot-restart / re-init does not throw duplicate registration.
+      // Register Hive adapters synchronously BEFORE any box is opened (fix
+      // typeId 33 crash). Guarded so hot-restart / re-init does not throw.
       if (!Hive.isAdapterRegistered(0)) {
         Hive.registerAdapter(DownloadStatusAdapter());
       }
@@ -76,106 +67,63 @@ void main() {
         Hive.registerAdapter(AudioQualityAdapter());
       }
 
+      // Limit image cache synchronously to reduce memory usage
+      PaintingBinding.instance.imageCache.maximumSize = 200;
+      PaintingBinding.instance.imageCache.maximumSizeBytes =
+          50 * 1024 * 1024; // 50MB
+
+      // Kick off Hive path initialization in parallel WITHOUT blocking runApp();
+      // DownloadProvider / MobileDownloadProvider await [hiveReady] post-frame.
+      final Future<void> hiveReady = Hive.initFlutter();
+
+      // Only await settingsService.init() before runApp() so frame 1 paints
+      // immediately with the user's exact theme, AMOLED, sidebar, and
+      // onboarding preferences — eliminating notification/COM/Keystore/Hive/
+      // filesystem stalls before the window becomes visible.
+      await settingsService.init();
+
+      // Pre-init log lines are buffered in memory by LoggingService and flushed
+      // once post-frame loggingService.init() completes.
       loggingService.info('Application starting...', component: 'Main');
       loggingService.info(
         'Session ${loggingService.sessionId}',
         component: 'Main',
       );
 
-      // Limit image cache to reduce memory usage
-      PaintingBinding.instance.imageCache.maximumSize = 200;
-      PaintingBinding.instance.imageCache.maximumSizeBytes =
-          50 * 1024 * 1024; // 50MB
-
-      // Platform-specific initialization
+      // Platform-specific service construction (purely synchronous)
       final isAndroid = PlatformUtils.isAndroid;
-
       loggingService.info(
         'Platform detected: ${PlatformUtils.platformName}',
         component: 'Main',
       );
-      loggingService.info('isAndroid = $isAndroid', component: 'Main');
 
-      // Get platform-specific services
       final cookieService = services.cookieService;
       final notificationService = services.notificationService;
 
-      // Only use WebView path if there's an active login (fetch in parallel on desktop)
-      late final bool isLoggedIn;
-      String? webViewPath;
-      if (isAndroid) {
-        isLoggedIn = await cookieService.isLoggedIn;
-      } else {
-        final results = await Future.wait<dynamic>([
-          cookieService.isLoggedIn,
-          cookieService.webViewPath,
-        ]);
-        isLoggedIn = results[0] as bool;
-        webViewPath = results[1] as String?;
-      }
-
-      final effectiveWebViewPath = isLoggedIn ? webViewPath : null;
-
-      // Create platform-specific yt-dlp and FFmpeg services
+      // Create platform-specific yt-dlp and FFmpeg services.
+      // WebView login path & userAgent are resolved post-frame by
+      // PlatformSettingsProvider._checkYouTubeLoginSilent().
       final YtdlpToolService ytdlpService;
       final FfmpegToolService ffmpegService;
 
       if (isAndroid) {
-        // Android: use yt-dlp binary service
         ytdlpService = YtdlpServiceAndroid(
           cookiePath: settingsService.settings.cookiePath,
-          webViewPath: effectiveWebViewPath,
+          webViewPath: null,
           notificationService: notificationService,
         );
-
         ffmpegService = FfmpegServiceAndroid();
-
-        loggingService.info(
-          'Using Android YtdlpServiceAndroid',
-          component: 'Main',
-        );
       } else {
-        // Windows/Desktop: use Process-based yt-dlp service
         ytdlpService = YtdlpService(
           ytdlpPath: settingsService.settings.ytdlpPath,
           cookiePath: settingsService.settings.cookiePath,
           cookieBrowser: settingsService.settings.cookieBrowser,
-          webViewPath: effectiveWebViewPath,
+          webViewPath: null,
           notificationService: notificationService,
         );
-
         ffmpegService = FfmpegService(
           ffmpegPath: settingsService.settings.ffmpegPath,
         );
-
-        loggingService.info('Using Windows services', component: 'Main');
-      }
-
-      // Platform-specific tool initialization:
-      // - Desktop: warm yt-dlp via background isolate (offloads Process.run)
-      // - Android: skip desktop Process.run probe and defer native init until
-      //   after the first frame so cold start isn't contended.
-      if (!isAndroid) {
-        compute(YtdlpService.checkBinaryAvailable, ytdlpService.ytdlpPath)
-            .then((version) {
-              if (version != null) {
-                ytdlpService.markReady(version);
-              } else {
-                return ytdlpService.initialize(); // fallback: try download
-              }
-            })
-            .then((_) {
-              loggingService.info(
-                'yt-dlp service initialized',
-                component: 'Main',
-              );
-            })
-            .catchError((e) {
-              loggingService.warning(
-                'yt-dlp initialization failed: $e',
-                component: 'Main',
-              );
-            });
       }
 
       runApp(
@@ -192,18 +140,26 @@ void main() {
             ChangeNotifierProvider(create: (_) => VideoProvider(ytdlpService)),
             if (PlatformUtils.isMobile)
               ChangeNotifierProvider<MobileDownloadProvider>(
-                create: (context) => MobileDownloadProvider(
-                  ytdlpService: ytdlpService,
-                  cookieService: cookieService,
-                  settingsProvider: context.read<PlatformSettingsProvider>(),
-                  notificationService: notificationService,
-                )..initialize(),
+                create: (context) {
+                  final provider = MobileDownloadProvider(
+                    ytdlpService: ytdlpService,
+                    cookieService: cookieService,
+                    settingsProvider: context.read<PlatformSettingsProvider>(),
+                    notificationService: notificationService,
+                    hiveReady: hiveReady,
+                  );
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    unawaited(provider.initialize());
+                  });
+                  return provider;
+                },
               ),
             ChangeNotifierProvider<DownloadProvider>(
               create: (context) => DownloadProvider(
                 ytdlpService,
                 notificationService,
                 context.read<PlatformSettingsProvider>(),
+                hiveReady: hiveReady,
               ),
             ),
             ChangeNotifierProvider(
@@ -232,27 +188,17 @@ void main() {
         ),
       );
 
-      // Defer nonessential startup checks (Android native warm-up, environment
-      // dump) until after the first usable frame is rendered.
+      // Defer logging file setup, OS notification registration, cookie probes,
+      // and environment dump until AFTER the first usable frame is painted.
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (isAndroid) {
-          unawaited(
-            ytdlpService
-                .initialize()
-                .then((_) {
-                  loggingService.info(
-                    'Android yt-dlp service initialized',
-                    component: 'Main',
-                  );
-                })
-                .catchError((e) {
-                  loggingService.warning(
-                    'Android yt-dlp initialization failed: $e',
-                    component: 'Main',
-                  );
-                }),
-          );
-        }
+        final prefs = settingsService.prefs;
+        unawaited(
+          Future.wait([
+            loggingService.init(prefs: prefs),
+            services.initializeAll(prefs: prefs),
+          ]),
+        );
+
         Future<void>.delayed(const Duration(milliseconds: 500), () async {
           String appVersion = 'unknown';
           String buildNumber = '0';

@@ -1,3 +1,4 @@
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/utils/platform_utils.dart';
 import 'cookie/cookie_service.dart';
 import 'cookie/cookie_service_android.dart';
@@ -15,6 +16,7 @@ class Services {
   NotificationService? _notificationServiceWindows;
   NotificationServiceAndroid? _notificationServiceAndroid;
   AuthService? _authService;
+  Future<void>? _initAllFuture;
 
   CookieService get cookieService {
     if (PlatformUtils.isAndroid) {
@@ -41,10 +43,14 @@ class Services {
     return _authService!;
   }
 
-  Future<void> initializeAll() async {
+  Future<void> initializeAll({SharedPreferences? prefs}) {
+    return _initAllFuture ??= _initializeAllInternal(prefs: prefs);
+  }
+
+  Future<void> _initializeAllInternal({SharedPreferences? prefs}) async {
     if (PlatformUtils.isAndroid) {
       await Future.wait([
-        (cookieService as CookieServiceAndroid).init(),
+        (cookieService as CookieServiceAndroid).init(prefs: prefs),
         (notificationService as NotificationServiceAndroid).init(),
       ]);
     } else {

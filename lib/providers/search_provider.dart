@@ -64,8 +64,9 @@ class SearchProvider extends ChangeNotifier {
     return mapped;
   }
 
-  List<SearchVideoResult> _searchResults = [];
-  List<SearchVideoResult> _trendingVideos = [];
+  List<SearchVideoResult> _searchResults = const [];
+  final Set<String> _searchResultIds = {};
+  List<SearchVideoResult> _trendingVideos = const [];
   bool _isLoading = false;
   bool _isLoadingMore = false;
   String? _error;
@@ -120,7 +121,10 @@ class SearchProvider extends ChangeNotifier {
               ),
             );
         if (myGen != _searchGen) return; // cancelled by newer search
-        _searchResults = results;
+        _searchResultIds
+          ..clear()
+          ..addAll(results.map((v) => v.id));
+        _searchResults = List<SearchVideoResult>.unmodifiable(results);
         _hasMoreResults = results.isNotEmpty;
       } catch (e, stackTrace) {
         if (myGen != _searchGen) return;
@@ -179,14 +183,23 @@ class SearchProvider extends ChangeNotifier {
       if (nextResults.isEmpty) {
         _hasMoreResults = false;
       } else {
-        final existingIds = _searchResults.map((video) => video.id).toSet();
-        _searchResults.addAll(
-          nextResults.where((video) => existingIds.add(video.id)),
-        );
-        const maxSearchResults = 200;
-        if (_searchResults.length > maxSearchResults) {
-          _searchResults = _searchResults.sublist(0, maxSearchResults);
-          _hasMoreResults = false;
+        final additions = <SearchVideoResult>[];
+        for (final video in nextResults) {
+          if (_searchResultIds.add(video.id)) {
+            additions.add(video);
+          }
+        }
+        if (additions.isNotEmpty) {
+          const maxSearchResults = 200;
+          final combined = [..._searchResults, ...additions];
+          if (combined.length > maxSearchResults) {
+            _searchResults = List<SearchVideoResult>.unmodifiable(
+              combined.sublist(0, maxSearchResults),
+            );
+            _hasMoreResults = false;
+          } else {
+            _searchResults = List<SearchVideoResult>.unmodifiable(combined);
+          }
         }
       }
     } catch (e, stackTrace) {
@@ -212,17 +225,24 @@ class SearchProvider extends ChangeNotifier {
   }
 
   Future<void> fetchTrending() async {
-    if (_trendingVideos.isNotEmpty || _isLoadingTrending) return;
+    if (_trendingVideos.isNotEmpty || _isLoadingTrending || _isDisposed) return;
 
     _isLoadingTrending = true;
     notifyListeners();
 
     try {
-      _trendingVideos = await _searchService.getTrendingVideos().timeout(
-        const Duration(seconds: 15),
-        onTimeout: () => throw TimeoutException('Trending fetch timed out - VPN may be slowing connection'),
-      );
+      final fetched = await _searchService
+          .getTrendingVideos(isCancelled: () => _isDisposed)
+          .timeout(
+            const Duration(seconds: 15),
+            onTimeout: () => throw TimeoutException(
+              'Trending fetch timed out - VPN may be slowing connection',
+            ),
+          );
+      if (_isDisposed) return;
+      _trendingVideos = List<SearchVideoResult>.unmodifiable(fetched);
     } catch (e, stackTrace) {
+      if (_isDisposed) return;
       LoggingService().error(
         'Fetch trending videos failed: $e',
         component: 'SearchProvider',
@@ -248,7 +268,8 @@ class SearchProvider extends ChangeNotifier {
     _searchService.resetPagination();
     _isLoading = false;
     _isLoadingMore = false;
-    _searchResults = [];
+    _searchResults = const [];
+    _searchResultIds.clear();
     _lastQuery = '';
     _error = null;
     _hasMoreResults = false;

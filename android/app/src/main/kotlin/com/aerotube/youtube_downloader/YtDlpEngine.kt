@@ -50,6 +50,9 @@ object YtDlpEngine {
     private val lastProgressValue = ConcurrentHashMap<String, Float>()
     private val jobLock = Any()
 
+    private val ytdlpInitLock = Any()
+    private val ffmpegInitLock = Any()
+
     @Volatile
     private var appContext: Context? = null
 
@@ -57,44 +60,56 @@ object YtDlpEngine {
     private var youtubeDLInitialized = false
 
     @Volatile
+    private var ejsPluginReady = false
+
+    @Volatile
     private var ffmpegReady = false
 
-    @Synchronized
+    @Volatile
+    private var cachedVersion: String? = null
+
     fun ensureYoutubeDL(context: Context) {
         val app = context.applicationContext
         appContext = app
-        if (!youtubeDLInitialized) {
-            YoutubeDL.getInstance().init(app)
-            youtubeDLInitialized = true
-            Log.d(TAG, "YoutubeDL initialized successfully")
+        if (youtubeDLInitialized && ejsPluginReady) return
+        synchronized(ytdlpInitLock) {
+            if (!youtubeDLInitialized) {
+                YoutubeDL.getInstance().init(app)
+                youtubeDLInitialized = true
+                Log.d(TAG, "YoutubeDL initialized successfully")
+            }
+            if (!ejsPluginReady) {
+                ensureEjsCachePlugin(app)
+                ejsPluginReady = true
+            }
         }
-        ensureEjsCachePlugin(app)
     }
 
-    @Synchronized
     fun ensureInit(context: Context) {
         ensureYoutubeDL(context)
-        ensureFfmpeg()
+        ensureFfmpeg(context)
     }
 
     /**
      * FFmpeg is only needed for post-processing (stream merge, thumbnail and
-     * metadata embedding). Retried on demand so a transient failure at app
-     * start doesn't silently disable embedding for the whole session.
+     * metadata embedding). Uses its own lock so cold-start FFmpeg.init() never
+     * stalls getVideoInfo/getVersion/searchVideos behind it.
      */
-    @Synchronized
     fun ensureFfmpeg(context: Context? = appContext): Boolean {
         if (ffmpegReady) return true
         val ctx = context?.applicationContext ?: return false
-        ffmpegReady = try {
-            FFmpeg.getInstance().init(ctx)
-            Log.d(TAG, "FFmpeg initialized successfully")
-            true
-        } catch (e: Throwable) {
-            Log.e(TAG, "FFmpeg unavailable — merge/thumbnail/metadata embedding will be skipped", e)
-            false
+        synchronized(ffmpegInitLock) {
+            if (ffmpegReady) return true
+            ffmpegReady = try {
+                FFmpeg.getInstance().init(ctx)
+                Log.d(TAG, "FFmpeg initialized successfully")
+                true
+            } catch (e: Throwable) {
+                Log.e(TAG, "FFmpeg unavailable — merge/thumbnail/metadata embedding will be skipped", e)
+                false
+            }
+            return ffmpegReady
         }
-        return ffmpegReady
     }
 
     /**
@@ -137,18 +152,26 @@ object YtDlpEngine {
     }
 
     fun getVersion(context: Context): String? {
+        cachedVersion?.let { return it }
         return try {
             ensureYoutubeDL(context)
             val youtubeDL = YoutubeDL.getInstance()
             val recordedVersion = youtubeDL.version(context.applicationContext)
-            if (!recordedVersion.isNullOrBlank()) return recordedVersion
+            if (!recordedVersion.isNullOrBlank()) {
+                cachedVersion = recordedVersion
+                return recordedVersion
+            }
 
             // The library records a version only after an update. The bundled
             // copy on a fresh install can report its version directly.
             val request = YoutubeDLRequest(emptyList<String>()).apply {
                 addOption("--version")
             }
-            youtubeDL.execute(request).out.trim().takeIf { it.isNotEmpty() }
+            val detected = youtubeDL.execute(request).out.trim().takeIf { it.isNotEmpty() }
+            if (detected != null) {
+                cachedVersion = detected
+            }
+            detected
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to get version", e)
             null
@@ -494,9 +517,11 @@ object YtDlpEngine {
                 pathFile.delete()
                 lastProgressEmitMs.remove(processId)
                 lastProgressValue.remove(processId)
+                cancelledIds.remove(processId)
                 synchronized(jobLock) {
                     if (activeJobs[processId] === launched) {
                         activeJobs.remove(processId)
+                        runTokens.remove(processId)
                     }
                 }
             }
@@ -512,18 +537,42 @@ object YtDlpEngine {
     }
 
     /**
+     * Resolve a same-filesystem temp dir (with `.nomedia` so Gallery ignores
+     * `.part` files) so finishing a download is an instant O(1) rename()
+     * instead of a slow byte-by-byte cross-filesystem copy from /data to FUSE.
+     * Falls back to `cacheDir/aerotube_temp` if the output dir isn't writable.
+     */
+    internal fun resolveSameFsTempDir(context: Context, outputPath: String): String {
+        try {
+            val outDir = File(outputPath)
+            val candidate = File(outDir, ".aerotube_tmp")
+            if (!candidate.exists()) {
+                candidate.mkdirs()
+            }
+            if (candidate.isDirectory && candidate.canWrite()) {
+                val nomedia = File(candidate, ".nomedia")
+                if (!nomedia.exists()) {
+                    try { nomedia.createNewFile() } catch (_: Throwable) {}
+                }
+                return candidate.absolutePath
+            }
+        } catch (_: Throwable) {}
+        return File(context.cacheDir, "aerotube_temp").absolutePath
+    }
+
+    /**
      * Fill engine-owned defaults when callers omit them.
      * printToFile is set here so the factory emits the correct 3-token
      * `--print-to-file after_move:filepath <file>` form.
      */
     private fun DownloadJob.withEngineDefaults(context: Context, pathFile: File): DownloadJob {
-        val activeCount = (activeJobs.size + 1).coerceAtLeast(1)
+        val activeCount = synchronized(jobLock) { (activeJobs.size + 1).coerceAtLeast(1) }
         val requested = concurrentFragments ?: DEFAULT_CONCURRENT_FRAGMENTS
         val sharedCap = (MAX_SHARED_FRAGMENTS / activeCount).coerceIn(2, DEFAULT_CONCURRENT_FRAGMENTS)
         val effectiveFragments = requested.coerceAtMost(sharedCap).coerceAtLeast(1)
         return copy(
             concurrentFragments = effectiveFragments,
-            tempDir = tempDir ?: File(context.cacheDir, "aerotube_temp").absolutePath,
+            tempDir = tempDir ?: resolveSameFsTempDir(context, outputPath),
             printToFile = printToFile ?: pathFile.absolutePath
         )
     }

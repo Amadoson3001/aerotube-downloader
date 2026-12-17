@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -38,6 +39,7 @@ class UpdateProvider extends ChangeNotifier {
   static const String _prefLastCheckedKey = 'last_app_update_check';
   bool _isDisposed = false;
   DateTime _lastProgressNotify = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _trailingProgressTimer;
 
   /// M22: throttle download progress notifyListeners to ~10 UI updates/sec
   /// (same pattern as ToolUpdateProvider).
@@ -90,7 +92,7 @@ class UpdateProvider extends ChangeNotifier {
       _lastChecked = DateTime.now();
       _staticLastChecked = _lastChecked;
       try {
-        final prefs = await SharedPreferences.getInstance();
+        final prefs = _settingsService?.prefs ?? await SharedPreferences.getInstance();
         await prefs.setInt(
           _prefLastCheckedKey,
           _lastChecked!.millisecondsSinceEpoch,
@@ -136,12 +138,23 @@ class UpdateProvider extends ChangeNotifier {
         (progress) {
           _downloadProgress = progress;
           final now = DateTime.now();
-          // Always notify on completion; otherwise throttle intermediate ticks.
+          // Always notify on completion; otherwise throttle with trailing edge.
           if (progress >= 1.0 ||
               now.difference(_lastProgressNotify).inMilliseconds >=
                   _progressThrottleMs) {
+            _trailingProgressTimer?.cancel();
+            _trailingProgressTimer = null;
             _lastProgressNotify = now;
             notifyListeners();
+          } else {
+            _trailingProgressTimer ??= Timer(
+              const Duration(milliseconds: _progressThrottleMs),
+              () {
+                _trailingProgressTimer = null;
+                _lastProgressNotify = DateTime.now();
+                notifyListeners();
+              },
+            );
           }
         },
         isCancelled: () => _cancelDownload,
@@ -267,6 +280,7 @@ class UpdateProvider extends ChangeNotifier {
 
   /// Skip this update
   void skipUpdate() {
+    if (_status == UpdateStatus.idle && _updateInfo == null) return;
     _status = UpdateStatus.idle;
     _updateInfo = null;
     notifyListeners();
@@ -274,6 +288,11 @@ class UpdateProvider extends ChangeNotifier {
 
   /// Reset to idle state
   void reset() {
+    if (_status == UpdateStatus.idle &&
+        _errorMessage == null &&
+        _downloadProgress == 0.0) {
+      return;
+    }
     _status = UpdateStatus.idle;
     _errorMessage = null;
     _downloadProgress = 0.0;
@@ -308,7 +327,7 @@ class UpdateProvider extends ChangeNotifier {
     }
     // Persistent throttle (survives app restarts, protects shared VPN IP)
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = _settingsService?.prefs ?? await SharedPreferences.getInstance();
       final stored = prefs.getInt(_prefLastCheckedKey);
       if (stored != null) {
         final storedTime = DateTime.fromMillisecondsSinceEpoch(stored);
@@ -334,6 +353,8 @@ class UpdateProvider extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _trailingProgressTimer?.cancel();
+    _trailingProgressTimer = null;
     super.dispose();
   }
 }

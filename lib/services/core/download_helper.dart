@@ -11,17 +11,22 @@ const _curlExe = r'C:\Windows\System32\curl.exe';
 /// Number of parallel connections.
 const _numConnections = 8;
 
-/// Shared HttpClient with keep-alive for pure-Dart fallback downloads.
+/// Shared HttpClient with keep-alive for HEAD probes and pure-Dart downloads.
 final HttpClient _sharedHttpClient = HttpClient()
   ..connectionTimeout = const Duration(seconds: 30);
 
-/// Check if curl.exe exists (fast filesystem check, no process spawn).
+final RegExp _whitespaceRegex = RegExp(r'\s+');
+bool? _cachedCurlExists;
+
+/// Check if curl.exe exists (cached once — avoids repeated sync Win32 stat).
 bool _curlExists() {
+  final cached = _cachedCurlExists;
+  if (cached != null) return cached;
   try {
-    return File(_curlExe).existsSync();
+    return _cachedCurlExists = File(_curlExe).existsSync();
   } catch (e) {
     LoggingService().debug('curl.exe check failed: $e', component: 'DownloadHelper');
-    return false;
+    return _cachedCurlExists = false;
   }
 }
 
@@ -38,35 +43,27 @@ void _validateCurlUrl(String url) {
   }
 }
 
-/// Get file size and check range support in a single HEAD request.
+/// Get file size and check range support in a single keep-alive HEAD request
+/// using [_sharedHttpClient] (avoids spawning curl.exe just for HEAD).
 /// Returns file size if ranges are supported, -1 otherwise.
 Future<int> _getFileSizeIfRangesOk(String url) async {
   try {
     _validateCurlUrl(url);
-    final r = await Process.run(_curlExe, [
-      '-sI', '-L', '--fail',
-      '--proto', '=https,http',
-      '--proto-redir', '=https,http',
-      '--max-time', '10',
-      '--max-redirs', '10',
-      '--',
-      url,
-    ]).timeout(const Duration(seconds: 15));
+    final req = await _sharedHttpClient
+        .openUrl('HEAD', Uri.parse(url))
+        .timeout(const Duration(seconds: 10));
+    req.followRedirects = true;
+    req.maxRedirects = 10;
+    final resp = await req.close().timeout(const Duration(seconds: 10));
+    await resp.drain<void>();
+    if (resp.statusCode != 200) return -1;
 
-    if (r.exitCode != 0) return -1;
+    final acceptRanges =
+        resp.headers.value(HttpHeaders.acceptRangesHeader)?.toLowerCase() ?? '';
+    if (!acceptRanges.contains('bytes')) return -1;
 
-    final output = (r.stdout as String).toLowerCase();
-    if (!output.contains('accept-ranges: bytes')) return -1;
-
-    // Find the LAST content-length (after all redirects)
-    int size = -1;
-    for (final line in (r.stdout as String).split('\n')) {
-      if (line.toLowerCase().startsWith('content-length:')) {
-        final val = int.tryParse(line.split(':').last.trim());
-        if (val != null && val > 0) size = val;
-      }
-    }
-    return size;
+    final contentLen = resp.contentLength;
+    return contentLen > 0 ? contentLen : -1;
   } catch (e) {
     LoggingService().debug('Failed to get file size/range support: $e', component: 'DownloadHelper');
     return -1;
@@ -151,21 +148,41 @@ Future<String> _multiDownload({
       proc.stderr.drain<void>();
     }
 
-    // Poll for progress + cancellation
+    // Poll for progress + cancellation asynchronously (no sync Win32 stats on UI isolate)
     bool killed = false;
-    poller = Timer.periodic(const Duration(milliseconds: 200), (_) {
+    bool polling = false;
+    poller = Timer.periodic(const Duration(milliseconds: 250), (_) {
       if (killed) return;
       if (isCancelled?.call() == true) {
         killed = true;
         for (final p in procs) { try { p.kill(); } catch (e) { LoggingService().debug('Failed to kill process: $e', component: 'DownloadHelper'); } }
         return;
       }
-      if (onProgress != null) {
-        int total = 0;
-        for (final f in chunkFiles) {
-          try { if (f.existsSync()) total += f.lengthSync(); } catch (e) { LoggingService().debug('Failed to read chunk file size: $e', component: 'DownloadHelper'); }
-        }
-        onProgress((total / fileSize).clamp(0.0, 0.99));
+      if (onProgress != null && !polling) {
+        polling = true;
+        unawaited(() async {
+          try {
+            final stats = await Future.wait(
+              chunkFiles.map((f) async {
+                try {
+                  final st = await f.stat();
+                  return st.type == FileSystemEntityType.file ? st.size : 0;
+                } catch (_) {
+                  return 0;
+                }
+              }),
+            );
+            if (!killed) {
+              int total = 0;
+              for (final s in stats) {
+                total += s;
+              }
+              onProgress((total / fileSize).clamp(0.0, 0.99));
+            }
+          } finally {
+            polling = false;
+          }
+        }());
       }
     });
 
@@ -203,17 +220,13 @@ Future<String> _multiDownload({
     return destPath;
 
   } catch (e) {
-    for (final p in procs) { try { p.kill(); } catch (e) { LoggingService().debug('Failed to kill process during cleanup: $e', component: 'DownloadHelper'); } }
-    // B3: await curl exit before deleting parts dir (Windows file lock)
-    try { await Future.wait(procs.map((p) => p.exitCode)).timeout(const Duration(seconds: 5)); } catch (_) {}
     try { await File(destPath).delete(); } catch (e) { LoggingService().debug('Failed to delete incomplete file: $e', component: 'DownloadHelper'); }
     rethrow;
   } finally {
     poller?.cancel();
-    // Ensure all curl processes are terminated before attempting dir delete
+    // Single process teardown wait before attempting dir delete (Windows file-lock race B3)
     for (final p in procs) { try { p.kill(); } catch (_) {} }
     try { await Future.wait(procs.map((p) => p.exitCode)).timeout(const Duration(seconds: 5)); } catch (_) {}
-    // Retry with delay for Windows file-lock race (B3)
     for (int i = 0; i < 3; i++) {
       try {
         if (await partsDir.exists()) await partsDir.delete(recursive: true);
@@ -251,7 +264,7 @@ Future<String> _singleDownload({
       url,
     ]);
 
-    proc.stderr
+    final stderrSub = proc.stderr
         .transform(const SystemEncoding().decoder)
         // Curl writes progress with \r; LineSplitter alone never emits a
         // chunk, so onProgress never fired. Split on both CR and LF.
@@ -260,7 +273,7 @@ Future<String> _singleDownload({
         .listen((line) {
       final t = line.trim();
       if (t.isEmpty || t.startsWith('%') || t.startsWith('D')) return;
-      final parts = t.split(RegExp(r'\s+'));
+      final parts = t.split(_whitespaceRegex);
       if (parts.isNotEmpty) {
         final pct = double.tryParse(parts[0]);
         if (pct != null && pct >= 0 && pct <= 100) {
@@ -268,7 +281,7 @@ Future<String> _singleDownload({
         }
       }
     });
-    proc.stdout.drain<void>();
+    final stdoutDrain = proc.stdout.drain<void>();
 
     bool killed = false;
     final cw = Timer.periodic(const Duration(milliseconds: 300), (_) {
@@ -277,6 +290,8 @@ Future<String> _singleDownload({
 
     final code = await proc.exitCode;
     cw.cancel();
+    unawaited(stderrSub.cancel());
+    unawaited(stdoutDrain.catchError((Object _) {}));
 
     if (killed || isCancelled?.call() == true) {
       try { await File(destPath).delete(); } catch (e) { LoggingService().debug('Failed to delete file on cancel: $e', component: 'DownloadHelper'); }
@@ -298,18 +313,32 @@ Future<String> _singleDownload({
     final req = await _sharedHttpClient.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 30));
     final resp = await req.close().timeout(const Duration(seconds: 30));
     if (resp.statusCode != 200) {
+      await resp.drain<void>();
       throw Exception('HTTP ${resp.statusCode}');
     }
 
     final total = resp.contentLength;
     int downloaded = 0;
+    int bufferedSinceFlush = 0;
+    var lastProgressMs = 0;
     sink = File(destPath).openWrite();
 
-    // Apply per-chunk timeout to avoid hanging forever on stalled transfer (B4)
+    // Apply per-chunk timeout, bounded sink backpressure, and 100ms progress throttle.
     await for (final chunk in resp.timeout(const Duration(seconds: 60))) {
       sink.add(chunk);
       downloaded += chunk.length;
-      if (total > 0) onProgress?.call((downloaded / total).clamp(0.0, 1.0));
+      bufferedSinceFlush += chunk.length;
+      if (bufferedSinceFlush >= 512 * 1024) {
+        await sink.flush();
+        bufferedSinceFlush = 0;
+      }
+      if (total > 0 && onProgress != null) {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - lastProgressMs >= 100 || downloaded >= total) {
+          lastProgressMs = nowMs;
+          onProgress((downloaded / total).clamp(0.0, 1.0));
+        }
+      }
       if (isCancelled?.call() == true) {
         throw Exception('Cancelled');
       }

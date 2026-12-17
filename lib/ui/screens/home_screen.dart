@@ -301,8 +301,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildDownloadForm(BuildContext context, VideoProvider videoProvider) {
     final colors = context.aero;
-    final settings = context.watch<PlatformSettingsProvider>();
-    final destination = settings.outputPath ?? 'Downloads folder';
+    final destination =
+        context.select<PlatformSettingsProvider, String?>(
+          (p) => p.outputPath,
+        ) ??
+        'Downloads folder';
     return AeroCard(
       hoverable: false,
       borderRadius: AeroRadius.lgBorderRadius,
@@ -504,18 +507,20 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-/// Active download card with live progress bar and pause/cancel controls.
+/// Recent activity panel with isolated active-card and history subscriptions
+/// so 10 Hz download progress ticks never rebuild history tiles or sibling cards.
 class _RightActivityPanel extends StatelessWidget {
   const _RightActivityPanel();
 
   @override
   Widget build(BuildContext context) {
     final colors = context.aero;
-    final active = context.select<DownloadProvider, List<DownloadItem>>(
-      (p) => p.activeDownloads,
+    // Cached identity-stable IDs list — does NOT change on progress ticks!
+    final activeIds = context.select<DownloadProvider, List<String>>(
+      (p) => p.activeDownloadIds,
     );
-    final history = context.select<DownloadProvider, List<DownloadItem>>(
-      (p) => p.historyDownloads,
+    final hasHistory = context.select<DownloadProvider, bool>(
+      (p) => p.historyDownloads.isNotEmpty,
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -538,18 +543,23 @@ class _RightActivityPanel extends StatelessWidget {
           ],
         ),
         const SizedBox(height: AeroSpace.md),
-        if (active.isNotEmpty) ...[
+        if (activeIds.isNotEmpty) ...[
           SectionHeader(
-            title: 'Active · ${active.length}',
+            title: 'Active · ${activeIds.length}',
             margin: const EdgeInsets.only(bottom: AeroSpace.sm),
           ),
-          ...active.take(3).map((item) => _ActiveDownloadCard(item: item)),
+          ...activeIds.take(3).map(
+                (id) => _ActiveDownloadCardSlot(
+                  key: ValueKey('home-active-$id'),
+                  downloadId: id,
+                ),
+              ),
         ],
-        if (history.isNotEmpty) ...[
-          if (active.isNotEmpty) const SizedBox(height: AeroSpace.md),
-          ...history.take(5).map((item) => _DesktopHistoryTile(item: item)),
+        if (hasHistory) ...[
+          if (activeIds.isNotEmpty) const SizedBox(height: AeroSpace.md),
+          const _DesktopHistorySection(),
         ],
-        if (active.isEmpty && history.isEmpty)
+        if (activeIds.isEmpty && !hasHistory)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: AeroSpace.lg),
             child: Row(
@@ -573,6 +583,41 @@ class _RightActivityPanel extends StatelessWidget {
           ),
       ],
     );
+  }
+}
+
+/// Isolated history section — only rebuilds when historyDownloads changes.
+class _DesktopHistorySection extends StatelessWidget {
+  const _DesktopHistorySection();
+
+  @override
+  Widget build(BuildContext context) {
+    final history = context.select<DownloadProvider, List<DownloadItem>>(
+      (p) => p.historyDownloads,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final item in history.take(5))
+          _DesktopHistoryTile(key: ValueKey('home-hist-${item.id}'), item: item),
+      ],
+    );
+  }
+}
+
+/// Subscribes only to its own DownloadItem via O(1) lookup.
+class _ActiveDownloadCardSlot extends StatelessWidget {
+  final String downloadId;
+
+  const _ActiveDownloadCardSlot({super.key, required this.downloadId});
+
+  @override
+  Widget build(BuildContext context) {
+    final item = context.select<DownloadProvider, DownloadItem?>(
+      (p) => p.activeDownloadById(downloadId),
+    );
+    if (item == null) return const SizedBox.shrink();
+    return RepaintBoundary(child: _ActiveDownloadCard(item: item));
   }
 }
 
@@ -609,7 +654,12 @@ class _ActiveDownloadCard extends StatelessWidget {
     final colors = context.aero;
     final dp = context.read<DownloadProvider>();
     final clampedProgress = item.progress.clamp(0.0, 1.0);
-    final progressValue = clampedProgress > 0 ? clampedProgress : null;
+    final isIdleZero =
+        item.status == DownloadStatus.paused ||
+        item.status == DownloadStatus.queued ||
+        item.status == DownloadStatus.pending;
+    final progressValue =
+        isIdleZero ? clampedProgress : (clampedProgress > 0 ? clampedProgress : null);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: AeroSpace.sm),
@@ -711,7 +761,7 @@ class _ActiveDownloadCard extends StatelessWidget {
 class _DesktopHistoryTile extends StatelessWidget {
   final DownloadItem item;
 
-  const _DesktopHistoryTile({required this.item});
+  const _DesktopHistoryTile({super.key, required this.item});
 
   String _formatFormatBadge() {
     if (item.audioOnly) return 'MP3';

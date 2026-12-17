@@ -19,6 +19,7 @@ class YtdlpReleaseChecker {
   DateTime? _cacheTime;
   DateTime? _lastFetchAttempt;
   HttpClient? _pinnedClient;
+  HttpClient? _plainClient;
 
   static const Duration _cacheExpiry = Duration(minutes: 60);
   static const Duration _throttleWindow = Duration(seconds: 60);
@@ -137,10 +138,10 @@ class YtdlpReleaseChecker {
       }
     }
 
-    HttpClient? plain;
     try {
-      plain = HttpClient();
-      return await tryFetch(plain);
+      _plainClient ??= HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
+      return await tryFetch(_plainClient!);
     } catch (e2) {
       if (_isRateLimitError(e2) && _cachedLatestVersion != null) {
         LoggingService().warning(
@@ -155,8 +156,6 @@ class YtdlpReleaseChecker {
         component: componentName,
       );
       throw YtdlpException('Failed to check latest version: $e2');
-    } finally {
-      plain?.close(force: true);
     }
   }
 }

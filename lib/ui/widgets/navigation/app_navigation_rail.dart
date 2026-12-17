@@ -126,7 +126,9 @@ class _AppNavigationRailState extends State<AppNavigationRail>
         AppNavigationRail.wideWindowBreakpoint;
     final targetExpanded = isSidebarExpanded && wideWindow;
 
-    if (!_initialized) {
+    if (!_initialized ||
+        readAppMotionDuration(context, AppNavigationRail._toggleDuration) ==
+            Duration.zero) {
       _initialized = true;
       _isExpanded = targetExpanded;
       _controller.value = targetExpanded ? 1.0 : 0.0;
@@ -135,19 +137,11 @@ class _AppNavigationRailState extends State<AppNavigationRail>
 
     if (targetExpanded != _isExpanded) {
       _isExpanded = targetExpanded;
-      final duration = readAppMotionDuration(
-        context,
-        AppNavigationRail._toggleDuration,
+      _controller.animateTo(
+        targetExpanded ? 1.0 : 0.0,
+        duration: AppNavigationRail._toggleDuration,
+        curve: Curves.linear,
       );
-      if (duration == Duration.zero) {
-        _controller.value = targetExpanded ? 1.0 : 0.0;
-      } else {
-        _controller.animateTo(
-          targetExpanded ? 1.0 : 0.0,
-          duration: duration,
-          curve: Curves.linear,
-        );
-      }
     }
   }
 
@@ -164,7 +158,26 @@ class _AppNavigationRailState extends State<AppNavigationRail>
   @override
   Widget build(BuildContext context) {
     final colors = context.aero;
-    final settings = context.watch<PlatformSettingsProvider>();
+    final railSnap = context
+        .select<
+          PlatformSettingsProvider,
+          ({
+            bool amoledDark,
+            bool isYouTubeLoggedIn,
+            bool isCookieActive,
+            String? profileImageUrl,
+            bool isSidebarExpanded,
+          })
+        >(
+          (s) => (
+            amoledDark: s.amoledDark,
+            isYouTubeLoggedIn: s.isYouTubeLoggedIn,
+            isCookieActive: s.isCookieActive,
+            profileImageUrl: s.youtubeProfileImageUrl,
+            isSidebarExpanded: s.isSidebarExpanded,
+          ),
+        );
+    final settings = context.read<PlatformSettingsProvider>();
     final wideWindow =
         MediaQuery.sizeOf(context).width >=
         AppNavigationRail.wideWindowBreakpoint;
@@ -174,12 +187,12 @@ class _AppNavigationRailState extends State<AppNavigationRail>
       (p) => p.activeCount,
     );
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isAmoled = isDark && settings.amoledDark;
+    final isAmoled = isDark && railSnap.amoledDark;
     final themeLabel = isAmoled ? 'AMOLED' : (isDark ? 'Dark' : 'Light');
-    final loggedIn = settings.isYouTubeLoggedIn;
+    final loggedIn = railSnap.isYouTubeLoggedIn;
     final statusColor = loggedIn
         ? colors.success
-        : settings.isCookieActive
+        : railSnap.isCookieActive
         ? colors.info
         : colors.onSurfaceFaint;
 
@@ -188,10 +201,7 @@ class _AppNavigationRailState extends State<AppNavigationRail>
       height: 32,
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: [
-            colors.primary,
-            colors.primary.withValues(alpha: 0.75),
-          ],
+          colors: [colors.primary, colors.primary.withValues(alpha: 0.75)],
         ),
         borderRadius: BorderRadius.circular(8),
       ),
@@ -233,11 +243,7 @@ class _AppNavigationRailState extends State<AppNavigationRail>
             ),
           ),
         ),
-        Icon(
-          Symbols.menu_open_rounded,
-          size: 18,
-          color: colors.onSurfaceMuted,
-        ),
+        Icon(Symbols.menu_open_rounded, size: 18, color: colors.onSurfaceMuted),
       ],
     );
 
@@ -390,10 +396,21 @@ class _AppNavigationRailState extends State<AppNavigationRail>
                               ),
                               child: ClipOval(
                                 child:
-                                    loggedIn &&
-                                        settings.youtubeProfileImageUrl != null
+                                    loggedIn && railSnap.profileImageUrl != null
                                     ? Image.network(
-                                        settings.youtubeProfileImageUrl!,
+                                        railSnap.profileImageUrl!,
+                                        cacheWidth:
+                                            (28 *
+                                                    MediaQuery.devicePixelRatioOf(
+                                                      context,
+                                                    ))
+                                                .round(),
+                                        cacheHeight:
+                                            (28 *
+                                                    MediaQuery.devicePixelRatioOf(
+                                                      context,
+                                                    ))
+                                                .round(),
                                         fit: BoxFit.cover,
                                         errorBuilder: (_, __, ___) => Icon(
                                           Symbols.person_rounded,
@@ -515,7 +532,7 @@ class _AppNavigationRailState extends State<AppNavigationRail>
       ),
     );
 
-    if (!settings.enableAnimations) {
+    if (!appMotionEnabled(context)) {
       return rail;
     }
 

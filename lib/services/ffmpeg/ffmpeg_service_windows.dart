@@ -1,8 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:math';
-import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:archive/archive_io.dart';
@@ -18,12 +18,29 @@ class FfmpegService implements FfmpegToolService {
   bool _isAvailable = false;
   bool _isInitialized = false;
   String? _currentVersion;
+  Future<void>? _initInFlight;
+
+  FfmpegUpdateInfo? _cachedUpdateInfo;
+  DateTime? _updateCacheTime;
+  DateTime? _lastUpdateFetchAttempt;
+  static const Duration _updateCacheExpiry = Duration(minutes: 60);
+  static const Duration _updateThrottleWindow = Duration(seconds: 60);
+
+  static final HttpClient _sharedClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15);
+  static final RegExp _versionRegex = RegExp(r'version\s+(\S+)');
+  static final RegExp _btbnVersionRegex = RegExp(r'N-\d+(?:-g[0-9a-fA-F]+)?');
 
   FfmpegService({String? ffmpegPath}) : _ffmpegPath = ffmpegPath;
 
   @override
   set ffmpegPath(String? path) {
+    if (_ffmpegPath == path) return;
     _ffmpegPath = path;
+    _isInitialized = false;
+    _isAvailable = false;
+    _currentVersion = null;
+    _initInFlight = null;
   }
 
   @override
@@ -34,9 +51,20 @@ class FfmpegService implements FfmpegToolService {
   bool get isAvailable => _isAvailable;
 
   @override
-  Future<void> initialize({bool force = false}) async {
-    if (_isInitialized && !force) return;
+  Future<void> initialize({bool force = false}) {
+    if (_isInitialized && !force) return Future<void>.value();
+    if (!force && _initInFlight != null) return _initInFlight!;
 
+    final future = _initializeImpl();
+    _initInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_initInFlight, future)) {
+        _initInFlight = null;
+      }
+    });
+  }
+
+  Future<void> _initializeImpl() async {
     // If path is not set, check for local managed version first
     if (_ffmpegPath == null) {
       try {
@@ -109,10 +137,12 @@ class FfmpegService implements FfmpegToolService {
   Future<void> _checkAvailability() async {
     try {
       final path = _ffmpegPath ?? 'ffmpeg';
-      var result = await Process.run(path, ['-version']);
+      var result = await Process.run(path, ['-version'])
+          .timeout(const Duration(seconds: 10));
       
       if (result.exitCode != 0 && PlatformUtils.isWindows && !path.toLowerCase().endsWith('.exe')) {
-        result = await Process.run('$path.exe', ['-version']);
+        result = await Process.run('$path.exe', ['-version'])
+            .timeout(const Duration(seconds: 10));
         if (result.exitCode == 0) {
           _isAvailable = true;
           if (_ffmpegPath != null) _ffmpegPath = '$_ffmpegPath.exe';
@@ -129,7 +159,7 @@ class FfmpegService implements FfmpegToolService {
         final firstLine = output.split('\n').firstOrNull;
         if (firstLine != null) {
           // Extract version number (e.g., "ffmpeg version 6.0-full_build-www.gyan.dev" -> "6.0-full_build-www.gyan.dev")
-          final versionMatch = RegExp(r'version\s+(\S+)').firstMatch(firstLine);
+          final versionMatch = _versionRegex.firstMatch(firstLine);
           _currentVersion = versionMatch?.group(1) ?? firstLine;
         }
       }
@@ -139,7 +169,8 @@ class FfmpegService implements FfmpegToolService {
         final path = _ffmpegPath ?? 'ffmpeg';
         if (!path.toLowerCase().endsWith('.exe')) {
           try {
-            final result = await Process.run('$path.exe', ['-version']);
+            final result = await Process.run('$path.exe', ['-version'])
+                .timeout(const Duration(seconds: 10));
             if (result.exitCode == 0) {
               _isAvailable = true;
               if (_ffmpegPath != null) _ffmpegPath = '$_ffmpegPath.exe';
@@ -147,7 +178,7 @@ class FfmpegService implements FfmpegToolService {
               final output = result.stdout.toString();
               final firstLine = output.split('\n').firstOrNull;
               if (firstLine != null) {
-                final versionMatch = RegExp(r'version\s+(\S+)').firstMatch(firstLine);
+                final versionMatch = _versionRegex.firstMatch(firstLine);
                 _currentVersion = versionMatch?.group(1) ?? firstLine;
               }
               return;
@@ -167,30 +198,64 @@ class FfmpegService implements FfmpegToolService {
     return _currentVersion;
   }
 
-  /// Check for FFmpeg updates
-  /// Note: FFmpeg doesn't have a simple API for latest version checks
-  /// This checks the Gyan.dev builds page for Windows builds
+  /// Check for FFmpeg updates (pooled keep-alive HttpClient, 60m cache, 60s throttle,
+  /// off-main-isolate JSON parse for 150-300 KB BtbN release payload).
   @override
   Future<FfmpegUpdateInfo?> checkForUpdate() async {
     final logger = LoggingService();
+    final now = DateTime.now();
+
+    if (_cachedUpdateInfo != null &&
+        _updateCacheTime != null &&
+        now.difference(_updateCacheTime!) < _updateCacheExpiry) {
+      return FfmpegUpdateInfo(
+        currentVersion: _currentVersion ?? 'Unknown',
+        latestVersion: _cachedUpdateInfo!.latestVersion,
+        downloadUrl: _cachedUpdateInfo!.downloadUrl,
+        publishedAt: _cachedUpdateInfo!.publishedAt,
+        releaseNotes: _cachedUpdateInfo!.releaseNotes,
+      );
+    }
+
+    if (_lastUpdateFetchAttempt != null &&
+        now.difference(_lastUpdateFetchAttempt!) < _updateThrottleWindow) {
+      return _cachedUpdateInfo;
+    }
+    _lastUpdateFetchAttempt = now;
+
     logger.info('Checking for FFmpeg updates...', component: 'FfmpegService');
 
     try {
-      // The installer downloads BtbN master builds (N-######). Comparing that
-      // against a Gyan.dev tag such as 7.1 always looks outdated.
-      final response = await http.get(
-        Uri.parse('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest'),
-        headers: {'Accept': 'application/vnd.github.v3+json'},
-      ).timeout(const Duration(seconds: 15));
+      final req = await _sharedClient
+          .getUrl(
+            Uri.parse(
+              'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest',
+            ),
+          )
+          .timeout(const Duration(seconds: 15));
+      req.headers.set('Accept', 'application/vnd.github.v3+json');
+      req.headers.set('User-Agent', 'AeroTube-Updater');
+      final token = Platform.environment['GITHUB_TOKEN'];
+      if (token != null && token.isNotEmpty) {
+        req.headers.set('Authorization', 'Bearer $token');
+      }
 
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body) as Map<String, dynamic>;
-        final blob = '${data['name'] ?? ''}\n${data['body'] ?? ''}';
-        final latestVersion = RegExp(
-          r'N-\d+(?:-g[0-9a-fA-F]+)?',
-        ).firstMatch(blob)?.group(0);
-        final publishedAt = data['published_at'] != null
-            ? DateTime.parse(data['published_at'] as String)
+      final resp = await req.close().timeout(const Duration(seconds: 15));
+      final body = await resp.transform(utf8.decoder).join();
+
+      if (resp.statusCode == 200) {
+        final parsed = await Isolate.run(() {
+          final data = json.decode(body) as Map<String, dynamic>;
+          return (
+            name: data['name'] as String? ?? '',
+            body: data['body'] as String? ?? '',
+            publishedAt: data['published_at'] as String?,
+          );
+        });
+        final blob = '${parsed.name}\n${parsed.body}';
+        final latestVersion = _btbnVersionRegex.firstMatch(blob)?.group(0);
+        final publishedAt = parsed.publishedAt != null
+            ? DateTime.tryParse(parsed.publishedAt!)
             : null;
 
         final downloadUrl = AppConstants.ffmpegBtbnDownloadUrl;
@@ -200,16 +265,21 @@ class FfmpegService implements FfmpegToolService {
           component: 'FfmpegService',
         );
 
-        return FfmpegUpdateInfo(
+        final info = FfmpegUpdateInfo(
           currentVersion: _currentVersion ?? 'Unknown',
           latestVersion: latestVersion,
           downloadUrl: downloadUrl,
           publishedAt: publishedAt,
-          releaseNotes: data['body'] as String? ?? 'New FFmpeg release available',
+          releaseNotes: parsed.body.isNotEmpty
+              ? parsed.body
+              : 'New FFmpeg release available',
         );
+        _cachedUpdateInfo = info;
+        _updateCacheTime = DateTime.now();
+        return info;
       }
 
-      return null;
+      return _cachedUpdateInfo;
     } catch (e, stackTrace) {
       logger.error(
         'Failed to check for FFmpeg updates',
@@ -217,7 +287,7 @@ class FfmpegService implements FfmpegToolService {
         error: e,
         stackTrace: stackTrace,
       );
-      return null;
+      return _cachedUpdateInfo;
     }
   }
 
@@ -276,11 +346,29 @@ class FfmpegService implements FfmpegToolService {
       if (isCancelled?.call() == true) {
         throw Exception('Cancelled');
       }
-      // Extraction is synchronous and the zip is ~130 MB. Run it off the UI
-      // isolate, and always close the zip stream so Windows can delete it.
+      // Fast path on Windows: built-in native bsdtar (`tar.exe`) extracts only
+      // ffmpeg.exe & ffprobe.exe 5-10x faster than pure-Dart ZipDecoder.
       final zipPath = tempZipFile.path;
       final destDir = ffmpegDir.path;
-      await Isolate.run(() => extractFfmpegBinariesSync(zipPath, destDir));
+      bool extractedNatively = false;
+      if (PlatformUtils.isWindows) {
+        try {
+          final tarResult = await Process.run('tar.exe', [
+            '-xf',
+            zipPath,
+            '-C',
+            destDir,
+            '--strip-components=2',
+            '*/bin/ffmpeg.exe',
+            '*/bin/ffprobe.exe',
+          ]).timeout(const Duration(seconds: 60));
+          extractedNatively = tarResult.exitCode == 0 &&
+              await File(p.join(destDir, 'ffmpeg.exe')).exists();
+        } catch (_) {}
+      }
+      if (!extractedNatively) {
+        await Isolate.run(() => extractFfmpegBinariesSync(zipPath, destDir));
+      }
 
       final ffmpegExe = File(p.join(ffmpegDir.path, 'ffmpeg.exe'));
       if (await ffmpegExe.exists()) {

@@ -87,8 +87,8 @@ class Win32Window {
   // Retrieves a class instance pointer for |window|
   static Win32Window* GetThisFromHandle(HWND const window) noexcept;
 
-  // Update the window frame's theme to match the system theme.
-  static void UpdateTheme(HWND const window);
+  // Update the window frame's theme and background brush to match system theme.
+  void UpdateTheme(HWND const window);
 
   bool quit_on_close_ = false;
 
@@ -97,6 +97,10 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+
+  // Solid brush matching AeroTube's scaffold background so the window shows
+  // immediately on launch without a white flash before Flutter's first frame.
+  HBRUSH background_brush_ = nullptr;
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

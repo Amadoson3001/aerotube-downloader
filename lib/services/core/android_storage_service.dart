@@ -13,6 +13,20 @@ class AndroidStorageService {
   static const _permissionRequestInProgressCode =
       'PermissionHandler.PermissionManager';
 
+  // Process-wide caches eliminate repeated fsync probe writes + MethodChannel
+  // IPCs on every download item (was 3 probe files + 2 IPCs per lookup).
+  static int? _cachedApiLevel;
+  static String? _cachedPublicDownloadPath;
+  static DateTime? _cachedPublicPathAt;
+  static final Map<String, ({bool writable, DateTime at})> _writableCache = {};
+  static const Duration _writableCacheTtl = Duration(minutes: 2);
+
+  static void invalidatePathCache() {
+    _cachedPublicDownloadPath = null;
+    _cachedPublicPathAt = null;
+    _writableCache.clear();
+  }
+
   /// Get the appropriate download directory based on Android version.
   /// Returns a writable path: public Downloads/AeroTube when possible,
   /// otherwise app-specific storage.
@@ -54,7 +68,13 @@ class AndroidStorageService {
   }
 
   /// Checks if a directory path is writable using a temporary probe file
+  /// (cached for 2 minutes to avoid repeated fsync/create/delete overhead).
   Future<bool> _isPathWritable(String dirPath) async {
+    final cached = _writableCache[dirPath];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < _writableCacheTtl) {
+      return cached.writable;
+    }
     try {
       final dir = Directory(dirPath);
       if (!await dir.exists()) {
@@ -63,10 +83,12 @@ class AndroidStorageService {
       final probe = File(
         p.join(dirPath, '.probe_${DateTime.now().microsecondsSinceEpoch}'),
       );
-      await probe.writeAsString('ok', flush: true);
+      await probe.writeAsString('ok');
       await probe.delete();
+      _writableCache[dirPath] = (writable: true, at: DateTime.now());
       return true;
     } catch (_) {
+      _writableCache[dirPath] = (writable: false, at: DateTime.now());
       return false;
     }
   }
@@ -74,6 +96,11 @@ class AndroidStorageService {
   /// Get the public Downloads/AeroTube folder.
   /// This is accessible to users and media scanners
   Future<String> _getPublicDownloadPath() async {
+    if (_cachedPublicDownloadPath != null &&
+        _cachedPublicPathAt != null &&
+        DateTime.now().difference(_cachedPublicPathAt!) < _writableCacheTtl) {
+      return _cachedPublicDownloadPath!;
+    }
     try {
       const channel = MethodChannel('com.aerotube.youtube_downloader/permissions');
       final nativePath = await channel.invokeMethod<String>('getExternalDownloadDir');
@@ -87,6 +114,8 @@ class AndroidStorageService {
             downloadPath = p.join(downloadPath, 'AeroTube');
           }
           if (await _isPathWritable(downloadPath)) {
+            _cachedPublicDownloadPath = downloadPath;
+            _cachedPublicPathAt = DateTime.now();
             return downloadPath;
           }
           _logger.warning(
@@ -111,6 +140,8 @@ class AndroidStorageService {
     try {
       const publicPath = '/storage/emulated/0/Download/AeroTube';
       if (await _isPathWritable(publicPath)) {
+        _cachedPublicDownloadPath = publicPath;
+        _cachedPublicPathAt = DateTime.now();
         return publicPath;
       }
       _logger.warning(
@@ -128,13 +159,15 @@ class AndroidStorageService {
     return getAppSpecificDownloadDirectory();
   }
 
-  /// Get Android API level
+  /// Get Android API level (cached statically — OS version never changes at runtime).
   Future<int> _getAndroidApiLevel() async {
+    final cached = _cachedApiLevel;
+    if (cached != null) return cached;
     try {
       const channel = MethodChannel('com.aerotube.youtube_downloader/permissions');
       final apiLevel = await channel.invokeMethod<int>('getApiLevel');
       if (apiLevel != null && apiLevel > 0) {
-        return apiLevel;
+        return _cachedApiLevel = apiLevel;
       }
     } catch (_) {}
 
@@ -143,7 +176,7 @@ class AndroidStorageService {
       final result = await Process.run('getprop', ['ro.build.version.sdk']);
       if (result.exitCode == 0) {
         final parsed = int.tryParse(result.stdout.toString().trim());
-        if (parsed != null && parsed > 0) return parsed;
+        if (parsed != null && parsed > 0) return _cachedApiLevel = parsed;
       }
     } catch (e) {
       _logger.warning(
@@ -618,10 +651,8 @@ class AndroidStorageService {
 
       if (await dir.exists()) {
         final now = DateTime.now();
-        // PF4 fix: avoid listSync blocking main isolate
-        final files = await dir.list(recursive: true).toList();
-
-        for (final file in files) {
+        // Stream directory entries without buffering the entire tree in RAM.
+        await for (final file in dir.list(recursive: true, followLinks: false)) {
           if (file is File) {
             final stat = await file.stat();
             final age = now.difference(stat.modified).inDays;

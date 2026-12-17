@@ -13,6 +13,7 @@ class NotificationServiceAndroid extends NotificationService {
   final LoggingService _logger = LoggingService();
 
   bool _isInitialized = false;
+  Future<void>? _initFuture;
   bool _permissionDenied = false;
   int _notificationIdCounter = 0;
 
@@ -21,30 +22,25 @@ class NotificationServiceAndroid extends NotificationService {
   static const String _channelIdGeneral = 'general_notifications';
   static const String _channelIdErrors = 'error_notifications';
 
-  /// Initialize notification service
+  /// Initialize notification service (idempotent single-flight).
+  /// Does not pop a blocking runtime permission dialog during cold start;
+  /// OnboardingScreen and [requestPermission] handle explicit prompts.
   @override
-  Future<void> init() async {
-    if (_isInitialized) return;
+  Future<void> init() {
+    if (_isInitialized) return Future<void>.value();
+    return _initFuture ??= _initInternal();
+  }
 
+  Future<void> _initInternal() async {
     try {
-      // Request notification permission on Android 13+. Denied is non-fatal —
-      // still initialize channels so the plugin works after a later grant.
+      // Check current permission status without popping a dialog during boot.
       if (PlatformUtils.isAndroid) {
         try {
           final status = await Permission.notification.status;
-          if (!status.isGranted) {
-            final result = await Permission.notification.request();
-            if (!result.isGranted) {
-              _logger.warning(
-                'Notification permission denied; continuing init without popup notifications',
-                component: 'NotificationServiceAndroid',
-              );
-              _permissionDenied = true;
-            }
-          }
+          _permissionDenied = !status.isGranted;
         } catch (e) {
           _logger.warning(
-            'Notification permission request failed: $e',
+            'Notification permission check failed: $e',
             component: 'NotificationServiceAndroid',
           );
         }
@@ -57,9 +53,9 @@ class NotificationServiceAndroid extends NotificationService {
 
       // iOS initialization settings
       const iosSettings = DarwinInitializationSettings(
-        requestAlertPermission: true,
-        requestBadgePermission: true,
-        requestSoundPermission: true,
+        requestAlertPermission: false,
+        requestBadgePermission: false,
+        requestSoundPermission: false,
       );
 
       const initializationSettings = InitializationSettings(
@@ -73,7 +69,7 @@ class NotificationServiceAndroid extends NotificationService {
         onDidReceiveNotificationResponse: _onNotificationTapped,
       );
 
-      // Create notification channels for Android
+      // Create notification channels for Android in parallel
       if (PlatformUtils.isAndroid) {
         await _createNotificationChannels();
       }
@@ -84,6 +80,7 @@ class NotificationServiceAndroid extends NotificationService {
         component: 'NotificationServiceAndroid',
       );
     } catch (e, stackTrace) {
+      _initFuture = null;
       _logger.error(
         'Failed to initialize notifications',
         component: 'NotificationServiceAndroid',
@@ -120,23 +117,17 @@ class NotificationServiceAndroid extends NotificationService {
       enableVibration: true,
     );
 
-    await _flutterLocalNotificationsPlugin
+    final androidPlugin = _flutterLocalNotificationsPlugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
-        >()
-        ?.createNotificationChannel(downloadChannel);
-
-    await _flutterLocalNotificationsPlugin
-        .resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin
-        >()
-        ?.createNotificationChannel(generalChannel);
-
-    await _flutterLocalNotificationsPlugin
-        .resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin
-        >()
-        ?.createNotificationChannel(errorChannel);
+        >();
+    if (androidPlugin != null) {
+      await Future.wait([
+        androidPlugin.createNotificationChannel(downloadChannel),
+        androidPlugin.createNotificationChannel(generalChannel),
+        androidPlugin.createNotificationChannel(errorChannel),
+      ]);
+    }
 
     _logger.info(
       'Notification channels created',
@@ -180,11 +171,18 @@ class NotificationServiceAndroid extends NotificationService {
     if (!alsoSystemNotification) return;
     if (!NotificationService.systemNotificationsEnabled) return;
 
-    if (!_isInitialized && !_permissionDenied) {
+    if (!_isInitialized) {
       await init();
     }
 
-    if (_permissionDenied) return;
+    if (_permissionDenied && PlatformUtils.isAndroid) {
+      // Re-check once in case the user granted permission during onboarding.
+      try {
+        final status = await Permission.notification.status;
+        _permissionDenied = !status.isGranted;
+      } catch (_) {}
+      if (_permissionDenied) return;
+    }
 
     try {
       _notificationIdCounter++;
@@ -259,11 +257,18 @@ class NotificationServiceAndroid extends NotificationService {
     int? maxProgress,
     String? payload,
   }) async {
-    if (!_isInitialized && !_permissionDenied) {
+    if (!_isInitialized) {
       await init();
     }
 
-    if (_permissionDenied) return;
+    if (_permissionDenied && PlatformUtils.isAndroid) {
+      // Re-check once in case the user granted permission during onboarding.
+      try {
+        final status = await Permission.notification.status;
+        _permissionDenied = !status.isGranted;
+      } catch (_) {}
+      if (_permissionDenied) return;
+    }
 
     try {
       final progressPercent = (progress * 100).toInt();
@@ -350,10 +355,12 @@ class NotificationServiceAndroid extends NotificationService {
     if (PlatformUtils.isAndroid) {
       final status = await Permission.notification.status;
       if (status.isGranted) {
+        _permissionDenied = false;
         return true;
       }
 
       final result = await Permission.notification.request();
+      _permissionDenied = !result.isGranted;
       return result.isGranted;
     }
     return true;

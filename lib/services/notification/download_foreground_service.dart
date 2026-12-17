@@ -246,11 +246,15 @@ class DownloadForegroundService {
     final percent = (progress.clamp(0.0, 1.0) * 100).round();
     final now = DateTime.now();
     final lastAt = _lastSentAt[downloadId];
-    final statusChanged = statusText != null && statusText != _lastSentStatus[downloadId];
-    final percentChanged = percent != _lastSentPercent[downloadId];
+    final prevStatus = _lastSentStatus[downloadId];
+    final isPhaseChange = statusText != null &&
+        statusText != prevStatus &&
+        !statusText.contains('%');
 
     final withinCooldown = lastAt != null && now.difference(lastAt) < _minSendInterval;
-    if (withinCooldown && !statusChanged && !percentChanged) return;
+    // Enforce the 1 Hz cooldown strictly except on terminal completion or
+    // explicit phase transitions (e.g. "Merging video + audio...").
+    if (withinCooldown && !isPhaseChange && percent < 100) return;
 
     _lastSentPercent[downloadId] = percent;
     _lastSentAt[downloadId] = now;
@@ -556,6 +560,9 @@ class DownloadForegroundService {
         );
       }
       _activeDownloads.clear();
+      _lastSentPercent.clear();
+      _lastSentAt.clear();
+      _lastSentStatus.clear();
       _logger.info(
         'All notifications cancelled',
         component: 'DownloadForegroundService',
@@ -572,6 +579,9 @@ class DownloadForegroundService {
       );
     }
     _activeDownloads.clear();
+    _lastSentPercent.clear();
+    _lastSentAt.clear();
+    _lastSentStatus.clear();
     _logger.info(
       'All notifications cancelled',
       component: 'DownloadForegroundService',

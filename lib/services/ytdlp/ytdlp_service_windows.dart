@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:async';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -121,6 +122,10 @@ _prune_challenge_cache()
   static const String _linuxDownloadUrl = AppConstants.ytdlpLinuxDownloadUrl;
   static const String _macosDownloadUrl = AppConstants.ytdlpMacosDownloadUrl;
 
+  Future<void>? _initInFlight;
+  Future<void>? _extractorCacheInFlight;
+  Future<String?>? _versionInFlight;
+
   YtdlpService({
     String? ytdlpPath,
     String? cookiePath,
@@ -191,8 +196,22 @@ _prune_challenge_cache()
       (_webViewPath != null ||
           (_cookieBrowser != null && _cookieBrowser != 'none'));
 
-  Future<void> _ensureExtractorCacheAndPlugin() async {
-    if (_extractorCachePath != null && _pluginDirPath != null) return;
+  Future<void> _ensureExtractorCacheAndPlugin() {
+    if (_extractorCachePath != null && _pluginDirPath != null) {
+      return Future<void>.value();
+    }
+    final existing = _extractorCacheInFlight;
+    if (existing != null) return existing;
+    final future = _ensureExtractorCacheAndPluginImpl();
+    _extractorCacheInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_extractorCacheInFlight, future)) {
+        _extractorCacheInFlight = null;
+      }
+    });
+  }
+
+  Future<void> _ensureExtractorCacheAndPluginImpl() async {
     try {
       final dir = await getApplicationSupportDirectory();
       _extractorCachePath = p.join(dir.path, 'ytdlp-extractor');
@@ -225,15 +244,25 @@ _prune_challenge_cache()
     }
   }
 
-  /// Initialize the service: locate or download yt-dlp
+  /// Initialize the service: locate or download yt-dlp (single-flight deduplicated).
   @override
-  Future<void> initialize({bool force = false}) async {
-    if (_isInitialized && !force) return;
+  Future<void> initialize({bool force = false}) {
+    if (_isInitialized && !force) return Future<void>.value();
+    if (!force && _initInFlight != null) return _initInFlight!;
     if (force) {
       _isInitialized = false;
       _cachedVersion = null;
     }
+    final future = _initializeImpl();
+    _initInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_initInFlight, future)) {
+        _initInFlight = null;
+      }
+    });
+  }
 
+  Future<void> _initializeImpl() async {
     try {
       final dir = await getApplicationSupportDirectory();
       await _ensureExtractorCacheAndPlugin();
@@ -281,7 +310,8 @@ _prune_challenge_cache()
     }
   }
 
-  /// Download yt-dlp binary (runs in a background isolate for full speed)
+  /// Download yt-dlp binary directly into targetFile.parent for O(1) atomic rename
+  /// (eliminates 18-36 MB redundant cross-directory copy).
   Future<void> _downloadYtdlp(File targetFile) async {
     if (!await targetFile.parent.exists()) {
       await targetFile.parent.create(recursive: true);
@@ -292,52 +322,34 @@ _prune_challenge_cache()
         : PlatformUtils.isMacOS
         ? _macosDownloadUrl
         : _linuxDownloadUrl;
-    // Use a private temp directory with a random suffix (O_EXCL semantics)
-    // instead of a guessable millisecond-timestamp name in the shared temp
-    // dir, which was vulnerable to predicted-name symlink/hijack races (M11).
-    final tempDir = await Directory.systemTemp.createTemp('yt-dlp-dl-');
-    final tempFileName = PlatformUtils.isWindows ? 'yt-dlp.exe' : 'yt-dlp';
-    final tempPath = p.join(tempDir.path, tempFileName);
+    final randSuffix =
+        '${DateTime.now().microsecondsSinceEpoch}_${Random().nextInt(0xFFFFFF)}';
+    final newFile = File('${targetFile.path}.$randSuffix.new');
+    final backupFile = File('${targetFile.path}.bak');
 
     try {
-      await downloadInBackground(url: url, destPath: tempPath);
+      await downloadInBackground(url: url, destPath: newFile.path);
 
-      // Atomic replace: copy to .new then rename, preserving original until new is ready (B16)
       if (await targetFile.exists()) {
-        final backupFile = File('${targetFile.path}.bak');
-        final newFile = File('${targetFile.path}.new');
-        // Clean stale temp files
         try {
           if (await backupFile.exists()) await backupFile.delete();
         } catch (_) {}
-        try {
-          if (await newFile.exists()) await newFile.delete();
-        } catch (_) {}
-        await File(tempPath).copy(newFile.path);
         await targetFile.rename(backupFile.path);
         try {
           await newFile.rename(targetFile.path);
-          await backupFile.delete();
+          try {
+            await backupFile.delete();
+          } catch (_) {}
         } catch (e) {
-          // Restore original on failure
           try {
             if (await targetFile.exists()) await targetFile.delete();
           } catch (_) {}
           try {
             await backupFile.rename(targetFile.path);
           } catch (_) {}
-          try {
-            if (await newFile.exists()) await newFile.delete();
-          } catch (_) {}
-          throw YtdlpException('Failed to copy temp file: $e');
+          throw YtdlpException('Failed to swap yt-dlp binary: $e');
         }
       } else {
-        // No existing binary: copy via temp .new then rename for atomicity
-        final newFile = File('${targetFile.path}.new');
-        try {
-          if (await newFile.exists()) await newFile.delete();
-        } catch (_) {}
-        await File(tempPath).copy(newFile.path);
         await newFile.rename(targetFile.path);
       }
 
@@ -348,9 +360,7 @@ _prune_challenge_cache()
       throw YtdlpException('Failed to download yt-dlp: $e');
     } finally {
       try {
-        // Recursively delete the private temp directory (binary + anything
-        // written alongside it).
-        if (tempDir.existsSync()) await tempDir.delete(recursive: true);
+        if (await newFile.exists()) await newFile.delete();
       } catch (e) {
         LoggingService().debug(
           'Failed to delete temp yt-dlp binary: $e',
@@ -404,63 +414,27 @@ _prune_challenge_cache()
     // spawning a ~300-800ms PyInstaller process on every fetch. Never cache
     // false so a later install/path fix still succeeds.
     if (_cachedVersion != null) {
-      if (!p.isAbsolute(_ytdlpPath) || File(_ytdlpPath).existsSync()) {
+      if (!p.isAbsolute(_ytdlpPath) || await File(_ytdlpPath).exists()) {
         return true;
       }
       _cachedVersion = null;
     }
-    try {
-      // First try with current path
-      var result = await Process.run(_ytdlpPath, ['--version']);
-      if (result.exitCode == 0) {
-        _cachedVersion = (result.stdout as String).trim();
-        return true;
-      }
-
-      // On Windows, retry with .exe suffix if the bare name failed
-      if (PlatformUtils.isWindows &&
-          !_ytdlpPath.toLowerCase().endsWith('.exe')) {
-        result = await Process.run('$_ytdlpPath.exe', ['--version']);
-        if (result.exitCode == 0) {
-          ytdlpPath = '$_ytdlpPath.exe'; // setter clears version cache
-          _cachedVersion = (result.stdout as String).trim();
-          return true;
-        }
-      }
-
-      return false;
-    } catch (e) {
-      // If process launch fails on Windows, retry with .exe
-      if (PlatformUtils.isWindows &&
-          !_ytdlpPath.toLowerCase().endsWith('.exe')) {
-        try {
-          final result = await Process.run('$_ytdlpPath.exe', ['--version']);
-          if (result.exitCode == 0) {
-            ytdlpPath = '$_ytdlpPath.exe'; // setter clears version cache
-            _cachedVersion = (result.stdout as String).trim();
-            return true;
-          }
-        } catch (e) {
-          LoggingService().warning(
-            'yt-dlp .exe fallback check failed: $e',
-            component: 'YtdlpService',
-          );
-        }
-      }
-      return false;
-    }
+    final version = await getVersion();
+    return version != null && version.isNotEmpty;
   }
 
   /// Lightweight binary check for background isolate (compute).
   /// Returns version string if available, null otherwise.
   static Future<String?> checkBinaryAvailable(String path) async {
     try {
-      var result = await Process.run(path, ['--version']);
+      var result = await Process.run(path, ['--version'])
+          .timeout(const Duration(seconds: 10));
       if (result.exitCode == 0) {
         return (result.stdout as String).trim();
       }
       if (PlatformUtils.isWindows && !path.toLowerCase().endsWith('.exe')) {
-        result = await Process.run('$path.exe', ['--version']);
+        result = await Process.run('$path.exe', ['--version'])
+            .timeout(const Duration(seconds: 10));
         if (result.exitCode == 0) {
           return (result.stdout as String).trim();
         }
@@ -480,16 +454,56 @@ _prune_challenge_cache()
   }
 
   @override
-  Future<String?> getVersion() async {
-    if (_cachedVersion != null) return _cachedVersion;
+  Future<String?> getVersion() {
+    if (_cachedVersion != null) return Future<String?>.value(_cachedVersion);
+    final existing = _versionInFlight;
+    if (existing != null) return existing;
+    final future = _getVersionImpl();
+    _versionInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_versionInFlight, future)) {
+        _versionInFlight = null;
+      }
+    });
+  }
+
+  Future<String?> _getVersionImpl() async {
     try {
-      final result = await Process.run(_ytdlpPath, ['--version']);
+      var result = await Process.run(_ytdlpPath, ['--version'])
+          .timeout(const Duration(seconds: 10));
       if (result.exitCode == 0) {
         _cachedVersion = (result.stdout as String).trim();
         return _cachedVersion;
       }
+      if (PlatformUtils.isWindows &&
+          !_ytdlpPath.toLowerCase().endsWith('.exe')) {
+        result = await Process.run('$_ytdlpPath.exe', ['--version'])
+            .timeout(const Duration(seconds: 10));
+        if (result.exitCode == 0) {
+          ytdlpPath = '$_ytdlpPath.exe';
+          _cachedVersion = (result.stdout as String).trim();
+          return _cachedVersion;
+        }
+      }
       return null;
     } catch (e) {
+      if (PlatformUtils.isWindows &&
+          !_ytdlpPath.toLowerCase().endsWith('.exe')) {
+        try {
+          final result = await Process.run('$_ytdlpPath.exe', ['--version'])
+              .timeout(const Duration(seconds: 10));
+          if (result.exitCode == 0) {
+            ytdlpPath = '$_ytdlpPath.exe';
+            _cachedVersion = (result.stdout as String).trim();
+            return _cachedVersion;
+          }
+        } catch (e2) {
+          LoggingService().warning(
+            'yt-dlp .exe fallback check failed: $e2',
+            component: 'YtdlpService',
+          );
+        }
+      }
       return null;
     }
   }
@@ -829,10 +843,18 @@ _prune_challenge_cache()
               '--newline',
               '--no-playlist',
               '--skip-download',
+              '--no-check-formats',
               '--no-warnings',
+              if (_extractorCachePath != null) ...[
+                '--cache-dir',
+                _extractorCachePath!,
+              ],
+              if (_pluginDirPath != null) ...['--plugin-dirs', _pluginDirPath!],
               if (_ffmpegPath != null) ...['--ffmpeg-location', _ffmpegPath!],
               if (_userAgent != null) ...['--user-agent', _userAgent!],
-              if (_cookiePath != null && File(_cookiePath!).existsSync()) ...[
+              if (_enableCookies &&
+                  _cookiePath != null &&
+                  await File(_cookiePath!).exists()) ...[
                 '--cookies',
                 _cookiePath!,
               ],
@@ -873,16 +895,16 @@ _prune_challenge_cache()
     }
 
     // ── Determine if we should retry without cookies / VPN fallback ──────
-    // M6: only strip cookies for cookie/VPN-class errors. A simple
-    // "video unavailable" must not double latency with a pointless retry.
+    // Only strip cookies when cookies were actually active — otherwise this
+    // would spawn an identical 45s PyInstaller process on every timeout/error.
     final shouldRetryWithoutCookies =
+        isUsingCookies &&
         lastError.isNotEmpty &&
         (_isVpnNetworkError(lastError) ||
             _isCookieRelatedError(lastError) ||
             lastError.toLowerCase().contains('timed out') ||
             lastError.contains('DPAPI') ||
-            lastError.contains('Failed to decrypt') ||
-            (isUsingCookies && _isVpnNetworkError(lastError)));
+            lastError.contains('Failed to decrypt'));
 
     // ── Attempt 2: without cookies (fixes LevelDB lock behind VPN, DPAPI) ─
     // M6: do NOT retry without cookies on every error just because cookies
@@ -972,9 +994,17 @@ _prune_challenge_cache()
           '--newline',
           '--no-playlist',
           '--skip-download',
+          '--no-check-formats',
           '--no-warnings',
+          if (_extractorCachePath != null) ...[
+            '--cache-dir',
+            _extractorCachePath!,
+          ],
+          if (_pluginDirPath != null) ...['--plugin-dirs', _pluginDirPath!],
           if (_ffmpegPath != null) ...['--ffmpeg-location', _ffmpegPath!],
-          if (_cookiePath != null && File(_cookiePath!).existsSync()) ...[
+          if (_enableCookies &&
+              _cookiePath != null &&
+              await File(_cookiePath!).exists()) ...[
             '--cookies',
             _cookiePath!,
           ],
@@ -1104,9 +1134,9 @@ _prune_challenge_cache()
     return [
       UrlValidator.normalizeVideoUrl(url),
       _enableCookies.toString(),
-      _cookiePath ?? '',
-      _cookieBrowser ?? '',
-      _webViewPath ?? '',
+      if (_enableCookies) _cookiePath ?? '',
+      if (_enableCookies) _cookieBrowser ?? '',
+      if (_enableCookies) _webViewPath ?? '',
       _userAgent ?? '',
     ].join('|');
   }
@@ -1205,8 +1235,11 @@ _prune_challenge_cache()
       await Future.wait<void>([
         stdoutSub.asFuture<void>(),
         stderrSub.asFuture<void>(),
-      ]).timeout(const Duration(milliseconds: 500), onTimeout: () => []);
-    } catch (_) {}
+      ]).timeout(const Duration(milliseconds: 500));
+    } catch (_) {
+      unawaited(stdoutSub.cancel().catchError((Object _) {}));
+      unawaited(stderrSub.cancel().catchError((Object _) {}));
+    }
     if (myGen != null && myGen == _videoFetchGen) _activeVideoProcess = null;
 
     return ProcessResult(
@@ -1228,6 +1261,8 @@ _prune_challenge_cache()
       '--newline',
       '--no-warnings',
       '--flat-playlist',
+      if (_extractorCachePath != null) ...['--cache-dir', _extractorCachePath!],
+      if (_pluginDirPath != null) ...['--plugin-dirs', _pluginDirPath!],
       '--retries',
       '3',
       '--extractor-retries',
@@ -1304,7 +1339,8 @@ _prune_challenge_cache()
       String? playlistTitle;
       int? expectedCount;
 
-      final stdoutFuture = process.stdout
+      int lastProgressMs = 0;
+      final stdoutSub = process.stdout
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen((line) {
@@ -1323,13 +1359,19 @@ _prune_challenge_cache()
               } else {
                 final video = PlaylistVideoItem.fromJson(json);
                 videos.add(video);
-                final videoTitle = video.title.length > 40
-                    ? '${video.title.substring(0, 40)}...'
-                    : video.title;
-                final countStr = expectedCount != null
-                    ? '${videos.length}/$expectedCount'
-                    : '${videos.length}';
-                onProgress?.call('Loading video $countStr: $videoTitle');
+                if (onProgress != null) {
+                  final nowMs = DateTime.now().millisecondsSinceEpoch;
+                  if (nowMs - lastProgressMs >= 150 || videos.length == 1) {
+                    lastProgressMs = nowMs;
+                    final videoTitle = video.title.length > 40
+                        ? '${video.title.substring(0, 40)}...'
+                        : video.title;
+                    final countStr = expectedCount != null
+                        ? '${videos.length}/$expectedCount'
+                        : '${videos.length}';
+                    onProgress('Loading video $countStr: $videoTitle');
+                  }
+                }
               }
             } catch (e) {
               LoggingService().warning(
@@ -1337,15 +1379,13 @@ _prune_challenge_cache()
                 component: 'YtdlpService',
               );
             }
-          })
-          .asFuture();
+          });
 
-      final stderrFuture = process.stderr
+      final stderrSub = process.stderr
           .transform(const Utf8Decoder(allowMalformed: true))
           .listen((data) {
             stderrBuffer.write(data);
-          })
-          .asFuture();
+          });
 
       int exitCode;
       try {
@@ -1361,9 +1401,13 @@ _prune_challenge_cache()
           },
         );
       } on YtdlpException {
+        unawaited(stdoutSub.cancel().catchError((Object _) {}));
+        unawaited(stderrSub.cancel().catchError((Object _) {}));
         _activePlaylistProcess = null;
         rethrow;
       } catch (e) {
+        unawaited(stdoutSub.cancel().catchError((Object _) {}));
+        unawaited(stderrSub.cancel().catchError((Object _) {}));
         _activePlaylistProcess = null;
         if (_playlistCancelRequested) {
           throw YtdlpCancelledException('Playlist fetch cancelled');
@@ -1372,10 +1416,13 @@ _prune_challenge_cache()
       }
       try {
         await Future.wait<void>([
-          stdoutFuture,
-          stderrFuture,
-        ]).timeout(const Duration(milliseconds: 500), onTimeout: () => []);
-      } catch (_) {}
+          stdoutSub.asFuture<void>(),
+          stderrSub.asFuture<void>(),
+        ]).timeout(const Duration(milliseconds: 500));
+      } catch (_) {
+        unawaited(stdoutSub.cancel().catchError((Object _) {}));
+        unawaited(stderrSub.cancel().catchError((Object _) {}));
+      }
       _activePlaylistProcess = null;
 
       if (exitCode != 0) {
@@ -1427,36 +1474,50 @@ _prune_challenge_cache()
         final isVpn =
             _isVpnNetworkError(msg) || msg.toLowerCase().contains('timed out');
         final isCookie = _isCookieRelatedError(msg);
-        if (isVpn || isCookie) {
-          LoggingService().warning(
-            'Playlist fetch failed ($msg), retrying without cookies/VPN fallback',
-            component: 'YtdlpService',
-          );
-          onProgress?.call(
-            'Retrying without browser cookies (VPN fallback)...',
-          );
-          try {
-            info = await runWithArgs(
-              _buildPlaylistArgs(
-                url,
-                stripCookies: true,
-                playlistItems: playlistItems,
-              ),
+        if (isVpn || (isCookie && isUsingCookies)) {
+          if (isUsingCookies) {
+            LoggingService().warning(
+              'Playlist fetch failed ($msg), retrying without cookies',
+              component: 'YtdlpService',
             );
-          } catch (e2) {
-            if (_isVpnNetworkError(e2.toString())) {
-              onProgress?.call('Retrying with VPN-tolerant settings...');
+            onProgress?.call(
+              'Retrying without browser cookies (VPN fallback)...',
+            );
+            try {
               info = await runWithArgs(
                 _buildPlaylistArgs(
                   url,
                   stripCookies: true,
-                  vpnFallback: true,
                   playlistItems: playlistItems,
                 ),
               );
-            } else {
-              rethrow;
+            } catch (e2) {
+              if (_isVpnNetworkError(e2.toString())) {
+                onProgress?.call('Retrying with VPN-tolerant settings...');
+                info = await runWithArgs(
+                  _buildPlaylistArgs(
+                    url,
+                    stripCookies: true,
+                    vpnFallback: true,
+                    playlistItems: playlistItems,
+                  ),
+                );
+              } else {
+                rethrow;
+              }
             }
+          } else {
+            // Cookies already disabled — go straight to VPN IPv4 fallback
+            // instead of running an identical duplicate subprocess.
+            onProgress?.call('Retrying with VPN-tolerant settings...');
+            info = await runWithArgs(
+              _buildPlaylistArgs(
+                url,
+                stripCookies: true,
+                vpnFallback: true,
+                playlistItems: playlistItems,
+              ),
+            );
           }
         } else {
           rethrow;
@@ -1476,15 +1537,19 @@ _prune_challenge_cache()
     int limit = 10,
   }) async {
     if (!_isInitialized) await initialize();
+    if (_extractorCachePath == null) await _ensureExtractorCacheAndPlugin();
     final n = limit.clamp(1, 25);
     final args = <String>[
       '--ignore-config',
       '--flat-playlist',
+      '--force-ipv4',
       '--no-warnings',
+      if (_extractorCachePath != null) ...['--cache-dir', _extractorCachePath!],
+      if (_pluginDirPath != null) ...['--plugin-dirs', _pluginDirPath!],
       '--socket-timeout',
       '15',
       '--retries',
-      '5',
+      '3',
       '-J',
       '--',
       'ytsearch$n:$query',
@@ -1512,7 +1577,7 @@ _prune_challenge_cache()
     if (out.isEmpty) {
       throw YtdlpException('yt-dlp search returned empty output');
     }
-    return jsonDecode(out) as Map<String, dynamic>;
+    return compute(_decodeJsonMapIsolate, out);
   }
 
   /// Download video with specified format
@@ -1563,8 +1628,11 @@ _prune_challenge_cache()
       }
     }
 
-    // Always write thumbnail to disk for History UI optimization
-    args.add('--write-thumbnail');
+    // Only fetch/write thumbnail when embedThumbnail is enabled (avoids an
+    // unnecessary HTTP request and disk write on every download).
+    if (embedThumbnail) {
+      args.add('--write-thumbnail');
+    }
 
     if (audioOnly) {
       // Audio only mode
@@ -1663,6 +1731,7 @@ _prune_challenge_cache()
     String? archivePath,
   }) {
     final args = <String>[
+      '--ignore-config',
       '--newline',
       '--no-playlist',
       if (_extractorCachePath != null) ...['--cache-dir', _extractorCachePath!],
@@ -1683,9 +1752,9 @@ _prune_challenge_cache()
       '--retry-sleep',
       'linear=1:3',
       '--concurrent-fragments',
-      '16',
+      '8',
       '--buffer-size',
-      '16K',
+      '64K',
       '--http-chunk-size',
       '10M',
       '--no-warnings',
@@ -2168,3 +2237,6 @@ class YtdlpCancelledException extends YtdlpException {
   @override
   String toString() => 'YtdlpCancelledException: $message';
 }
+
+Map<String, dynamic> _decodeJsonMapIsolate(String raw) =>
+    jsonDecode(raw) as Map<String, dynamic>;

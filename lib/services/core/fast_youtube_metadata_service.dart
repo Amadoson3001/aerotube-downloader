@@ -12,7 +12,11 @@ typedef FastPreviewFetcher = Future<SearchVideoResult?> Function(String videoId)
 /// can render title/thumbnail/channel/duration in <1s while yt-dlp resolves the
 /// full adaptive format ladder in parallel.
 class FastYouTubeMetadataService {
-  final YoutubeExplode? _ownedYt;
+  static YoutubeExplode? _sharedExplode;
+  static YoutubeExplode get sharedExplode => _sharedExplode ??= YoutubeExplode();
+
+  final YoutubeExplode? _yt;
+  final bool _ownsYt;
   final FastPreviewFetcher? _fetcherOverride;
   final MetadataCache<SearchVideoResult> _cache =
       MetadataCache<SearchVideoResult>(
@@ -23,9 +27,10 @@ class FastYouTubeMetadataService {
   FastYouTubeMetadataService({
     YoutubeExplode? youtubeExplode,
     FastPreviewFetcher? fetcherOverride,
-  }) : _ownedYt = fetcherOverride == null
-           ? (youtubeExplode ?? YoutubeExplode())
+  }) : _yt = fetcherOverride == null
+           ? (youtubeExplode ?? sharedExplode)
            : null,
+       _ownsYt = false,
        _fetcherOverride = fetcherOverride;
 
   Future<SearchVideoResult?> fetchPreview(
@@ -71,7 +76,7 @@ class FastYouTubeMetadataService {
   }
 
   Future<SearchVideoResult?> _fetchFromExplode(String videoId) async {
-    final video = await _ownedYt!.videos.get(videoId);
+    final video = await _yt!.videos.get(videoId);
     return SearchVideoResult(
       id: video.id.value,
       title: video.title,
@@ -84,6 +89,8 @@ class FastYouTubeMetadataService {
   }
 
   void dispose() {
-    _ownedYt?.close();
+    if (_ownsYt) {
+      _yt?.close();
+    }
   }
 }

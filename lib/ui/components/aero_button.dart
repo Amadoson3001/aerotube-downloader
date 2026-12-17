@@ -296,12 +296,14 @@ class _AeroButtonState extends State<AeroButton> {
     if (widget.isLoading) {
       final double spinnerSize = isCompact ? 16 : 18;
       content = Center(
-        child: SizedBox(
-          width: spinnerSize,
-          height: spinnerSize,
-          child: CircularProgressIndicator(
-            strokeWidth: 2,
-            valueColor: AlwaysStoppedAnimation<Color>(fgColor),
+        child: RepaintBoundary(
+          child: SizedBox(
+            width: spinnerSize,
+            height: spinnerSize,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              valueColor: AlwaysStoppedAnimation<Color>(fgColor),
+            ),
           ),
         ),
       );

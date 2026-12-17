@@ -1,33 +1,5 @@
 class UrlSanitizer {
-  static const List<String> _sensitiveParams = [
-    'cookie',
-    'cookies',
-    'token',
-    'key',
-    'auth',
-    'session',
-    'sid',
-    'ssid',
-    'access_token',
-    'refresh_token',
-    'api_key',
-    'apikey',
-    'secret',
-    'password',
-    'pwd',
-    'pass',
-    'credentials',
-    'oauth',
-    'bearer',
-    'jwt',
-    'signature',
-    'sig',
-    'nonce',
-    'timestamp',
-    'hash',
-  ];
-
-  static const List<String> _sensitiveHeaders = [
+  static const Set<String> _sensitiveHeaders = {
     'authorization',
     'cookie',
     'set-cookie',
@@ -40,7 +12,7 @@ class UrlSanitizer {
     'x-goog-api-key',
     'x-goog-authuser',
     'x-goog-visitor-id',
-  ];
+  };
 
   /// Header-name prefixes whose values should always be redacted even if the
   /// exact name isn't in [_sensitiveHeaders] (covers rotating variants like
@@ -50,18 +22,53 @@ class UrlSanitizer {
     'x-goog-',
   ];
 
+  // Precompiled regexes — avoids compiling 54+ RegExps per log call.
+  static final RegExp _urlPattern = RegExp(
+    r'https?://[^\s<>"{}|\\^`\[\]]+',
+    caseSensitive: false,
+  );
+
+  static final RegExp _bearerPattern = RegExp(
+    r'\bBearer\s+[^\s,;]+',
+    caseSensitive: false,
+  );
+
+  // Longest alternatives first so `access_token` matches before `token`, etc.
+  static const String _sensitiveParamsAlternation =
+      'access_token|refresh_token|credentials|signature|timestamp|password|'
+      'cookies|session|api_key|cookie|secret|apikey|bearer|token|oauth|nonce|'
+      'auth|pass|hash|ssid|key|pwd|sid|sig';
+
+  static final RegExp _sensitiveKeyValuePattern = RegExp(
+    '((?:$_sensitiveParamsAlternation)\\s*[:=])\\s*[^\\s&,;]*',
+    caseSensitive: false,
+  );
+
+  static final RegExp _sensitiveFragmentPattern = RegExp(
+    '(?:$_sensitiveParamsAlternation)[:=]',
+    caseSensitive: false,
+  );
+
+  static final RegExp _sensitiveKeyPattern = RegExp(
+    _sensitiveParamsAlternation,
+    caseSensitive: false,
+  );
+
   static String sanitize(String input) {
     if (input.isEmpty) return input;
 
-    try {
-      final urlPattern = RegExp(
-        r'https?://[^\s<>"{}|\\^`\[\]]+',
-        caseSensitive: false,
-      );
+    // Fast path: plain log lines with no URL scheme, key=value, key:value, or Bearer.
+    final hasScheme = input.contains('://');
+    final hasSep = input.contains('=') || input.contains(':');
+    final hasSpace = input.contains(' ') || input.contains('\t');
+    if (!hasScheme && !hasSep && !hasSpace) return input;
 
-      final sanitized = input.replaceAllMapped(urlPattern, (match) {
-        return _sanitizeUrl(match.group(0)!);
-      });
+    try {
+      final sanitized = hasScheme
+          ? input.replaceAllMapped(_urlPattern, (match) {
+              return _sanitizeUrl(match.group(0)!);
+            })
+          : input;
       return _sanitizeSensitiveData(sanitized);
     } catch (e) {
       return _sanitizeSensitiveData(input);
@@ -73,9 +80,7 @@ class UrlSanitizer {
       final uri = Uri.parse(url);
 
       // Detect a sensitive query parameter anywhere in the URL.
-      final hasSensitiveParam = uri.queryParameters.keys.any(
-        (key) => _isSensitiveKey(key),
-      );
+      final hasSensitiveParam = uri.queryParameters.keys.any(_isSensitiveKey);
 
       // Also detect a sensitive token in the URL fragment. Tokens are
       // frequently delivered in the fragment (e.g. OAuth implicit grants put
@@ -109,50 +114,25 @@ class UrlSanitizer {
   }
 
   /// True when [key] (case-insensitive) matches any sensitive substring.
-  static bool _isSensitiveKey(String key) {
-    final lower = key.toLowerCase();
-    return _sensitiveParams.any((sensitive) => lower.contains(sensitive));
-  }
+  static bool _isSensitiveKey(String key) => _sensitiveKeyPattern.hasMatch(key);
 
   /// Inspects a URL fragment for `key=value` style tokens with sensitive keys.
   /// Fragments use both `&` and `;` as separators across OAuth providers.
   static bool _fragmentContainsSensitiveData(String fragment) {
     if (fragment.isEmpty) return false;
-    final lower = fragment.toLowerCase();
-    // Match `access_token=`, `token:`, etc. anywhere in the fragment.
-    for (final sensitive in _sensitiveParams) {
-      if (lower.contains('$sensitive=') ||
-          lower.contains('$sensitive:')) {
-        return true;
-      }
-    }
-    return false;
+    return _sensitiveFragmentPattern.hasMatch(fragment);
   }
 
   static String _sanitizeSensitiveData(String input) {
-    String result = input.replaceAll(
-      RegExp(r'\bBearer\s+[^\s,;]+', caseSensitive: false),
-      'Bearer [REDACTED]',
-    );
-
-    for (final param in _sensitiveParams) {
-      final patterns = [
-        RegExp('$param=[^&\\s]*', caseSensitive: false),
-        RegExp('$param\\s*[:=]\\s*[^\\s,;]*', caseSensitive: false),
-      ];
-
-      for (final pattern in patterns) {
-        result = result.replaceAllMapped(pattern, (match) {
-          final matchStr = match.group(0)!;
-          final separatorIndex = matchStr.indexOf(RegExp(r'[=:]'));
-          if (separatorIndex == -1) return matchStr;
-          
-          final key = matchStr.substring(0, separatorIndex + 1);
-          return '$key[REDACTED]';
-        });
-      }
+    String result = input;
+    if (result.contains(' ') || result.contains('\t')) {
+      result = result.replaceAll(_bearerPattern, 'Bearer [REDACTED]');
     }
-
+    if (result.contains('=') || result.contains(':')) {
+      result = result.replaceAllMapped(_sensitiveKeyValuePattern, (match) {
+        return '${match.group(1)!}[REDACTED]';
+      });
+    }
     return result;
   }
 
@@ -173,11 +153,7 @@ class UrlSanitizer {
     final sanitized = <String, dynamic>{};
 
     for (final entry in json.entries) {
-      final isSensitive = _sensitiveParams.any(
-        (sensitive) => entry.key.toLowerCase().contains(sensitive),
-      );
-
-      if (isSensitive) {
+      if (_isSensitiveKey(entry.key)) {
         sanitized[entry.key] = '[REDACTED]';
       } else if (entry.value is String) {
         sanitized[entry.key] = sanitize(entry.value as String);
@@ -194,9 +170,7 @@ class UrlSanitizer {
   }
 
   static bool containsSensitiveData(String input) {
-    final lowerInput = input.toLowerCase();
-    return _sensitiveParams.any(
-      (param) => lowerInput.contains('$param=') || lowerInput.contains('$param:'),
-    );
+    if (input.isEmpty) return false;
+    return _sensitiveFragmentPattern.hasMatch(input);
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
@@ -8,6 +9,7 @@ import 'core/theme/tokens/colors.dart';
 import 'providers/download_provider.dart';
 import 'providers/platform_settings_provider.dart';
 import 'providers/navigation_provider.dart';
+import 'services/core/fetch_priority.dart';
 import 'services/notification/notification_service.dart';
 import 'services/deep_link_handler.dart';
 import 'ui/screens/home_screen.dart';
@@ -30,7 +32,7 @@ class App extends StatefulWidget {
   State<App> createState() => _AppState();
 }
 
-class _AppState extends State<App> with TickerProviderStateMixin {
+class _AppState extends State<App> with SingleTickerProviderStateMixin {
   bool _hasAnimatedIn = false;
   bool _onboardingComplete = false;
   bool _hasCheckedUpdates = false;
@@ -77,6 +79,8 @@ class _AppState extends State<App> with TickerProviderStateMixin {
   }
 
   Future<void> _checkForUpdates() async {
+    if (!mounted) return;
+    await FetchPriority.waitForIdle();
     if (!mounted) return;
     final updateProvider = context.read<UpdateProvider>();
     await updateProvider.checkOnStartup();
@@ -142,10 +146,10 @@ class _AppState extends State<App> with TickerProviderStateMixin {
           : Builder(
               builder: (context) {
                 if (!_hasCheckedUpdates) {
+                  _hasCheckedUpdates = true;
                   WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (!mounted || _hasCheckedUpdates) return;
-                    _hasCheckedUpdates = true;
-                    _checkForUpdates();
+                    if (!mounted) return;
+                    unawaited(_checkForUpdates());
                   });
                 }
                 if (PlatformUtils.isMobile) {
@@ -172,131 +176,134 @@ class _AppState extends State<App> with TickerProviderStateMixin {
                     ],
                   );
                 }
-                final isCompactDesktop =
-                    MediaQuery.sizeOf(context).width < 600;
-                return Stack(
-                  children: [
-                    CallbackShortcuts(
-                      bindings: <ShortcutActivator, VoidCallback>{
-                        const SingleActivator(
-                          LogicalKeyboardKey.digit1,
-                          control: true,
-                        ): () {
-                          context.read<NavigationProvider>().switchToHome();
-                        },
-                        const SingleActivator(
-                          LogicalKeyboardKey.digit2,
-                          control: true,
-                        ): () {
-                          context.read<NavigationProvider>().switchToSearch();
-                        },
-                        const SingleActivator(
-                          LogicalKeyboardKey.keyF,
-                          control: true,
-                        ): () {
-                          context.read<NavigationProvider>().switchToSearch();
-                        },
-                        const SingleActivator(
-                          LogicalKeyboardKey.digit3,
-                          control: true,
-                        ): () {
-                          context.read<NavigationProvider>().switchToLibrary();
-                        },
-                        const SingleActivator(
-                          LogicalKeyboardKey.digit4,
-                          control: true,
-                        ): () {
-                          context.read<NavigationProvider>().switchToSettings();
-                        },
-                        const SingleActivator(
-                          LogicalKeyboardKey.comma,
-                          control: true,
-                        ): () {
-                          context.read<NavigationProvider>().switchToSettings();
-                        },
-                        const SingleActivator(
-                          LogicalKeyboardKey.keyB,
-                          control: true,
-                        ): () {
-                          final sp = context.read<PlatformSettingsProvider>();
-                          if (MediaQuery.sizeOf(context).width >=
-                              AppNavigationRail.wideWindowBreakpoint) {
-                            sp.setSidebarExpanded(!sp.isSidebarExpanded);
-                          }
-                        },
-                      },
-                      child: Focus(
-                        autofocus: true,
-                        child: Scaffold(
-                          backgroundColor: Theme.of(
-                            context,
-                          ).scaffoldBackgroundColor,
-                          bottomNavigationBar: isCompactDesktop
-                              ? const _CompactDesktopBottomBar()
-                              : null,
-                          body: Row(
-                            children: [
-                              if (!isCompactDesktop)
-                                AppNavigationRail(
-                                  entranceController: _entranceController,
-                                ),
-                              Expanded(
-                                child: RepaintBoundary(
-                                  child: Selector<NavigationProvider, int>(
-                                    selector: (_, p) => p.currentIndex,
-                                    builder: (context, currentIndex, _) {
-                                      return Column(
-                                        children: [
-                                          // 56 px top strip with breadcrumb and readiness pill
-                                          AeroDesktopTopStrip(
-                                            currentIndex: currentIndex,
-                                          ),
-                                          Expanded(
-                                            child: Center(
-                                              child: ConstrainedBox(
-                                                constraints:
-                                                    const BoxConstraints(
-                                                      maxWidth: 1100,
-                                                    ),
-                                                child: AeroTabTransitionStack(
-                                                  index: currentIndex,
-                                                  duration: appMotionDuration(
-                                                    context,
-                                                    AppMotion.medium,
-                                                  ),
-                                                  children: _screens,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          // Mini download tray docked at bottom of content
-                                          const MiniDownloadTray(),
-                                        ],
-                                      );
-                                    },
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    // PF8: RepaintBoundary isolates overlay repaints from main scaffold
-                    Selector<NavigationProvider, int>(
-                      selector: (_, p) => p.currentIndex,
-                      builder: (context, idx, _) => idx == 3
-                          ? const SizedBox.shrink()
-                          : const RepaintBoundary(
-                              child: FloatingProgressOverlay(
-                                showDownloadProgress: false,
-                              ),
-                            ),
-                    ),
-                  ],
+                return _DesktopAppShell(
+                  entranceController: _entranceController,
+                  screens: _screens,
                 );
               },
             ),
+    );
+  }
+}
+
+/// Desktop shell that caches its keyboard shortcut map and only rebuilds the
+/// navigation layout when crossing the 600 px breakpoint (not on every resize pixel).
+class _DesktopAppShell extends StatefulWidget {
+  final AnimationController entranceController;
+  final List<Widget> screens;
+
+  const _DesktopAppShell({
+    required this.entranceController,
+    required this.screens,
+  });
+
+  @override
+  State<_DesktopAppShell> createState() => _DesktopAppShellState();
+}
+
+class _DesktopAppShellState extends State<_DesktopAppShell> {
+  late final Map<ShortcutActivator, VoidCallback> _shortcuts;
+
+  @override
+  void initState() {
+    super.initState();
+    _shortcuts = <ShortcutActivator, VoidCallback>{
+      const SingleActivator(LogicalKeyboardKey.digit1, control: true): () {
+        context.read<NavigationProvider>().switchToHome();
+      },
+      const SingleActivator(LogicalKeyboardKey.digit2, control: true): () {
+        context.read<NavigationProvider>().switchToSearch();
+      },
+      const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+        context.read<NavigationProvider>().switchToSearch();
+      },
+      const SingleActivator(LogicalKeyboardKey.digit3, control: true): () {
+        context.read<NavigationProvider>().switchToLibrary();
+      },
+      const SingleActivator(LogicalKeyboardKey.digit4, control: true): () {
+        context.read<NavigationProvider>().switchToSettings();
+      },
+      const SingleActivator(LogicalKeyboardKey.comma, control: true): () {
+        context.read<NavigationProvider>().switchToSettings();
+      },
+      const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+        final sp = context.read<PlatformSettingsProvider>();
+        if (MediaQuery.sizeOf(context).width >=
+            AppNavigationRail.wideWindowBreakpoint) {
+          sp.setSidebarExpanded(!sp.isSidebarExpanded);
+        }
+      },
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isCompactDesktop = MediaQuery.sizeOf(context).width < 600;
+    return Stack(
+      children: [
+        CallbackShortcuts(
+          bindings: _shortcuts,
+          child: Focus(
+            autofocus: true,
+            child: Scaffold(
+              backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+              bottomNavigationBar: isCompactDesktop
+                  ? const _CompactDesktopBottomBar()
+                  : null,
+              body: Row(
+                children: [
+                  if (!isCompactDesktop)
+                    AppNavigationRail(
+                      entranceController: widget.entranceController,
+                    ),
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: Selector<NavigationProvider, int>(
+                        selector: (_, p) => p.currentIndex,
+                        builder: (context, currentIndex, _) {
+                          return Column(
+                            children: [
+                              AeroDesktopTopStrip(currentIndex: currentIndex),
+                              Expanded(
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 1100,
+                                    ),
+                                    child: AeroTabTransitionStack(
+                                      index: currentIndex,
+                                      duration: appMotionDuration(
+                                        context,
+                                        AppMotion.medium,
+                                      ),
+                                      children: widget.screens,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const RepaintBoundary(
+                                child: MiniDownloadTray(),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Selector<NavigationProvider, int>(
+          selector: (_, p) => p.currentIndex,
+          builder: (context, idx, _) => idx == 3
+              ? const SizedBox.shrink()
+              : const RepaintBoundary(
+                  child: FloatingProgressOverlay(showDownloadProgress: false),
+                ),
+        ),
+      ],
     );
   }
 }
@@ -322,6 +329,7 @@ class _CompactDesktopBottomBar extends StatelessWidget {
         border: Border(top: BorderSide(color: colors.outline)),
       ),
       child: NavigationBar(
+        animationDuration: appMotionDuration(context, AppMotion.medium),
         height: 62,
         backgroundColor: Colors.transparent,
         elevation: 0,

@@ -15,74 +15,71 @@ class ActiveDownloadsTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final List<DownloadItem> downloads = PlatformUtils.isMobile
-        ? context.select<MobileDownloadProvider, List<DownloadItem>>(
-            (p) => p.activeDownloads,
+    final List<String> downloads = PlatformUtils.isMobile
+        ? context.select<MobileDownloadProvider, List<String>>(
+            (p) => p.activeDownloadIds,
           )
-        : context.select<DownloadProvider, List<DownloadItem>>(
-            (p) => p.activeDownloads,
+        : context.select<DownloadProvider, List<String>>(
+            (p) => p.activeDownloadIds,
           );
 
     if (downloads.isEmpty) {
       return EmptyState(
         icon: Symbols.download_rounded,
         title: 'No active downloads',
-        description: 'Paste a video URL to start downloading',
+        description:
+            'Add a video URL on Home and your transfer progress will appear here.',
         actionLabel: 'Go to Home',
         onAction: () => context.read<NavigationProvider>().switchToHome(),
       );
     }
 
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1160),
-        child: ListView.builder(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AeroSpace.lg,
-            vertical: AeroSpace.sm,
-          ),
-          itemCount: downloads.length,
-          itemBuilder: (context, index) {
-            final item = downloads[index];
-            return DownloadItemCard(
-              key: ValueKey(item.id),
-              item: item,
-              onCancel: () {
-                if (PlatformUtils.isMobile) {
-                  context.read<MobileDownloadProvider>().cancelDownload(
-                    item.id,
-                  );
-                } else {
-                  context.read<DownloadProvider>().cancelDownload(item.id);
-                }
-              },
-              onPause: () {
-                if (PlatformUtils.isMobile) {
-                  context.read<MobileDownloadProvider>().pauseDownload(item.id);
-                } else {
-                  context.read<DownloadProvider>().pauseDownload(item.id);
-                }
-              },
-              onResume: () {
-                if (PlatformUtils.isMobile) {
-                  context.read<MobileDownloadProvider>().resumeDownload(
-                    item.id,
-                  );
-                } else {
-                  context.read<DownloadProvider>().resumeDownload(item.id);
-                }
-              },
-              onRetry: () {
-                if (PlatformUtils.isMobile) {
-                  context.read<MobileDownloadProvider>().retryDownload(item.id);
-                } else {
-                  context.read<DownloadProvider>().retryDownload(item.id);
-                }
-              },
-            );
-          },
-        ),
+    return ListView.builder(
+      scrollCacheExtent: const ScrollCacheExtent.pixels(400),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AeroSpace.lg,
+        vertical: AeroSpace.sm,
       ),
+      itemCount: downloads.length,
+      itemBuilder: (context, index) =>
+          _ActiveRow(key: ValueKey(downloads[index]), id: downloads[index]),
+    );
+  }
+}
+
+// Keep each subscription outside the sliver builder so a progress tick
+// only rebuilds the row whose DownloadItem was replaced.
+class _ActiveRow extends StatelessWidget {
+  const _ActiveRow({required this.id, required super.key});
+  final String id;
+
+  @override
+  Widget build(BuildContext context) {
+    if (PlatformUtils.isMobile) {
+      final item = context.select<MobileDownloadProvider, DownloadItem?>(
+        (p) => p.activeDownloadById(id),
+      );
+      if (item == null) return const SizedBox.shrink();
+      final provider = context.read<MobileDownloadProvider>();
+      return DownloadItemCard(
+        item: item,
+        onCancel: () => provider.cancelDownload(id),
+        onPause: () => provider.pauseDownload(id),
+        onResume: () => provider.resumeDownload(id),
+        onRetry: () => provider.retryDownload(id),
+      );
+    }
+    final item = context.select<DownloadProvider, DownloadItem?>(
+      (p) => p.activeDownloadById(id),
+    );
+    if (item == null) return const SizedBox.shrink();
+    final provider = context.read<DownloadProvider>();
+    return DownloadItemCard(
+      item: item,
+      onCancel: () => provider.cancelDownload(id),
+      onPause: () => provider.pauseDownload(id),
+      onResume: () => provider.resumeDownload(id),
+      onRetry: () => provider.retryDownload(id),
     );
   }
 }
