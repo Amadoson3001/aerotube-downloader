@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/navigation_provider.dart';
+import '../providers/platform_settings_provider.dart';
 import '../providers/playlist_provider.dart';
 import '../providers/video_provider.dart';
 import 'core/deep_link_service.dart';
@@ -32,14 +33,24 @@ class DeepLinkHandler {
         if (context.mounted) handleLink(context, link);
       },
       onError: (error) {
-        loggingService.warning('Deep link stream error: $error', component: 'DeepLink');
+        loggingService.warning(
+          'Deep link stream error: $error',
+          component: 'DeepLink',
+        );
       },
     );
-    _deepLinkService.getInitialLink().then((initialLink) {
-      if (initialLink != null && context.mounted) handleLink(context, initialLink);
-    }).catchError((e) {
-      loggingService.warning('Failed to read initial deep link: $e', component: 'DeepLink');
-    });
+    _deepLinkService
+        .getInitialLink()
+        .then((initialLink) {
+          if (initialLink != null && context.mounted)
+            handleLink(context, initialLink);
+        })
+        .catchError((e) {
+          loggingService.warning(
+            'Failed to read initial deep link: $e',
+            component: 'DeepLink',
+          );
+        });
   }
 
   void handleLink(BuildContext context, String link) {
@@ -75,8 +86,10 @@ class DeepLinkHandler {
       }
     } else {
       final videoProvider = context.read<VideoProvider>();
+      final quality = context.read<PlatformSettingsProvider>().defaultQuality;
+      videoProvider.setPreferredQuality(quality);
       videoProvider.fetchVideoInfo(url);
-      videoProvider.setAudioOnly(false);
+      videoProvider.setAudioOnly(quality == 'Audio Only');
       if (PlatformUtils.isMobile) {
         // context here is above MaterialApp, so Navigator.of(context) throws.
         _push(const MobileResultScreen());
@@ -84,7 +97,10 @@ class DeepLinkHandler {
         context.read<NavigationProvider>().switchToHome();
       }
     }
-    context.read<NotificationService>().show(title: 'Link opened', body: 'Fetching media');
+    context.read<NotificationService>().show(
+      title: 'Link opened',
+      body: 'Fetching media',
+    );
   }
 
   bool _isResultRouteActive = false;

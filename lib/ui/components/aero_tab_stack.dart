@@ -28,12 +28,18 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late final CurvedAnimation _inCurve;
+  late Animation<double> _blend;
   int? _outgoingIndex;
   int _generation = 0;
+  // Lazy-mount tabs on first visit so cold start doesn't instantiate all 4
+  // top-level screens (and their providers/I/O) on frame 1; once visited, keep
+  // mounted so scroll position and local state are preserved across switches.
+  late final Set<int> _visitedIndices;
 
   @override
   void initState() {
     super.initState();
+    _visitedIndices = {widget.index};
     _controller = AnimationController(
       vsync: this,
       duration: widget.duration,
@@ -44,25 +50,32 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
       curve: AppMotion.decelerate,
       reverseCurve: AppMotion.accelerate,
     );
+    _blend = _inCurve;
   }
 
   @override
   void didUpdateWidget(covariant AeroTabTransitionStack oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _visitedIndices.add(widget.index);
     if (_controller.duration != widget.duration) {
       _controller.duration = widget.duration;
     }
-    if (oldWidget.index == widget.index) return;
-
     if (widget.duration == Duration.zero) {
       _outgoingIndex = null;
       _controller.value = 1.0;
       return;
     }
 
+    if (oldWidget.index == widget.index) return;
+    // Preserve the currently painted blend when reversing a quick tap.
+    final reversing = widget.index == _outgoingIndex;
+    final start = reversing ? 1.0 - _blend.value : 0.0;
+    _blend = start == 0
+        ? _inCurve
+        : Tween<double>(begin: start, end: 1).animate(_inCurve);
     _outgoingIndex = oldWidget.index;
     final gen = ++_generation;
-    _controller.forward(from: 0.0).whenComplete(() {
+    _controller.forward(from: 0).whenComplete(() {
       if (!mounted || gen != _generation) return;
       setState(() => _outgoingIndex = null);
     });
@@ -84,11 +97,7 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
       clipBehavior: Clip.hardEdge,
       children: [
         for (var i = 0; i < widget.children.length; i++)
-          _layer(
-            index: i,
-            background: bg,
-            animate: animate,
-          ),
+          _layer(index: i, background: bg, animate: animate),
       ],
     );
   }
@@ -102,32 +111,39 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
     final outgoing = index == _outgoingIndex;
     final onstage = active || outgoing;
 
+    if (!onstage && !_visitedIndices.contains(index)) {
+      return const SizedBox.shrink();
+    }
+
     final Animation<double> opacity;
-    if (!animate) {
-      opacity = active
-          ? kAlwaysCompleteAnimation
-          : kAlwaysDismissedAnimation;
-    } else if (active) {
-      opacity = _inCurve;
-    } else if (outgoing) {
-      opacity = ReverseAnimation(_inCurve);
+    // Only fade the upper layer. Fading both exposes the scaffold and
+    // makes the crossfade look different depending on travel direction.
+    if (!animate || _outgoingIndex == null) {
+      opacity = active ? kAlwaysCompleteAnimation : kAlwaysDismissedAnimation;
+    } else if (active && index > _outgoingIndex!) {
+      opacity = _blend;
+    } else if (outgoing && index > widget.index) {
+      opacity = ReverseAnimation(_blend);
     } else {
-      opacity = kAlwaysDismissedAnimation;
+      opacity = kAlwaysCompleteAnimation;
     }
 
     return Offstage(
       offstage: !onstage,
       child: TickerMode(
         enabled: active,
-        child: IgnorePointer(
-          ignoring: !active,
-          child: ExcludeSemantics(
-            excluding: !active,
-            child: FadeTransition(
-              opacity: opacity,
-              child: ColoredBox(
-                color: background,
-                child: widget.children[index],
+        child: ExcludeFocus(
+          excluding: !active,
+          child: IgnorePointer(
+            ignoring: !active,
+            child: ExcludeSemantics(
+              excluding: !active,
+              child: FadeTransition(
+                opacity: opacity,
+                child: ColoredBox(
+                  color: background,
+                  child: widget.children[index],
+                ),
               ),
             ),
           ),

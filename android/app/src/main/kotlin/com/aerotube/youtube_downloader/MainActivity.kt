@@ -1478,6 +1478,13 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun extractDeepLink(intent: Intent?): String? {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            // Shares may include a title. Dart validates the extracted URL
+            // through the same public-host checks as VIEW intents.
+            val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT) ?: return null
+            return Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+                .find(text.take(16384))?.value?.trimEnd('.', ',', '!', ';')
+        }
         if (intent?.action != Intent.ACTION_VIEW) return null
 
         val data = intent.data ?: return null

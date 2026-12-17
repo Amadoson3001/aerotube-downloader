@@ -45,6 +45,7 @@ class MobileVideoConfigurationWidget extends StatefulWidget {
 
 class _MobileVideoConfigurationWidgetState
     extends State<MobileVideoConfigurationWidget> {
+  static final RegExp _pathSeparatorRegex = RegExp(r'[\\/]');
   bool _optionsExpanded = false;
 
   @override
@@ -155,7 +156,10 @@ class _MobileVideoConfigurationWidgetState
     VideoInfo video,
   ) {
     final screenWidth = MediaQuery.sizeOf(context).width;
-    final headerHeight = screenWidth * 9 / 16;
+    final headerHeight = (screenWidth * 9 / 16).clamp(
+      120.0,
+      (MediaQuery.sizeOf(context).height * .42).clamp(120.0, 420.0),
+    );
 
     return SliverAppBar(
       pinned: true,
@@ -374,7 +378,13 @@ class _MobileVideoConfigurationWidgetState
     VideoProvider provider,
     VideoInfo video,
   ) {
-    final settingsProvider = context.watch<PlatformSettingsProvider>();
+    final settingsProvider = context.read<PlatformSettingsProvider>();
+    final language = context.select<PlatformSettingsProvider, String>(
+      (s) => s.defaultSubtitleLanguage,
+    );
+    final skipSponsors = context.select<PlatformSettingsProvider, bool>(
+      (s) => s.sponsorBlockEnabled,
+    );
 
     return AeroCard(
       borderRadius: AeroRadius.mdBorderRadius,
@@ -400,14 +410,15 @@ class _MobileVideoConfigurationWidgetState
                     color: aero.onSurfaceMuted,
                   ),
                   const SizedBox(width: AeroSpace.md),
-                  Text(
-                    'More Options',
-                    style: AeroText.bodySm.copyWith(
-                      color: aero.onSurface,
-                      fontWeight: FontWeight.w600,
+                  Expanded(
+                    child: Text(
+                      'More options',
+                      style: AeroText.bodySm.copyWith(
+                        color: aero.onSurface,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
-                  const Spacer(),
                   AnimatedRotation(
                     turns: _optionsExpanded ? 0.5 : 0.0,
                     duration: appMotionDuration(context, AppMotion.short),
@@ -423,63 +434,61 @@ class _MobileVideoConfigurationWidgetState
           ),
 
           // Options rows
-          AnimatedCrossFade(
+          AnimatedSize(
+            alignment: Alignment.topCenter,
             duration: appMotionDuration(context, AppMotion.medium),
-            sizeCurve: AppMotion.emphasized,
-            firstCurve: AppMotion.accelerate,
-            secondCurve: AppMotion.decelerate,
-            crossFadeState: _optionsExpanded
-                ? CrossFadeState.showSecond
-                : CrossFadeState.showFirst,
-            firstChild: const SizedBox.shrink(),
-            secondChild: Column(
-              children: [
-                Divider(height: 1, color: aero.outline),
+            curve: AppMotion.emphasized,
+            child: !_optionsExpanded
+                ? const SizedBox(width: double.infinity)
+                : Column(
+                    children: [
+                      Divider(height: 1, color: aero.outline),
 
-                // Container row
-                SettingsRow(
-                  icon: Symbols.folder_zip_rounded,
-                  title: 'Container',
-                  subtitle: provider.audioOnly
-                      ? 'Audio stream default'
-                      : (provider.selectedVideoFormat?.extension ?? 'mp4')
-                            .toUpperCase(),
-                  trailing: Text(
-                    provider.audioOnly
-                        ? (provider.selectedAudioMergeStream?.extension ??
-                                  'AUDIO')
-                              .toUpperCase()
-                        : (provider.selectedVideoFormat?.extension ?? 'MP4')
-                              .toUpperCase(),
-                    style: AeroText.caption.copyWith(
-                      color: aero.primary,
-                      fontWeight: FontWeight.w700,
-                    ),
+                      // Container row
+                      SettingsRow(
+                        icon: Symbols.folder_zip_rounded,
+                        title: 'Container',
+                        subtitle: provider.audioOnly
+                            ? 'Audio stream default'
+                            : (provider.selectedVideoFormat?.extension ?? 'mp4')
+                                  .toUpperCase(),
+                        trailing: Text(
+                          provider.audioOnly
+                              ? (provider.selectedAudioMergeStream?.extension ??
+                                        'AUDIO')
+                                    .toUpperCase()
+                              : (provider.selectedVideoFormat?.extension ??
+                                        'MP4')
+                                    .toUpperCase(),
+                          style: AeroText.caption.copyWith(
+                            color: aero.primary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      Divider(height: 1, color: aero.outline),
+
+                      // Subtitles row
+                      SubtitleConfigurationSection(
+                        provider: provider,
+                        video: video,
+                        preferredLanguage: language,
+                      ),
+
+                      // SponsorBlock row
+                      SettingsRow(
+                        icon: Symbols.shield_rounded,
+                        title: 'SponsorBlock',
+                        subtitle: 'Skip sponsored segments automatically',
+                        trailing: Switch(
+                          value: skipSponsors,
+                          onChanged: (v) =>
+                              settingsProvider.setSponsorBlockEnabled(v),
+                          activeThumbColor: aero.primary,
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                Divider(height: 1, color: aero.outline),
-
-                // Subtitles row
-                SubtitleConfigurationSection(
-                  provider: provider,
-                  video: video,
-                  preferredLanguage: settingsProvider.defaultSubtitleLanguage,
-                ),
-
-                // SponsorBlock row
-                SettingsRow(
-                  icon: Symbols.shield_rounded,
-                  title: 'SponsorBlock',
-                  subtitle: 'Skip sponsored segments automatically',
-                  trailing: Switch(
-                    value: settingsProvider.sponsorBlockEnabled,
-                    onChanged: (v) =>
-                        settingsProvider.setSponsorBlockEnabled(v),
-                    activeThumbColor: aero.primary,
-                  ),
-                ),
-              ],
-            ),
           ),
         ],
       ),
@@ -496,8 +505,10 @@ class _MobileVideoConfigurationWidgetState
     VideoProvider provider,
     VideoInfo video,
   ) {
-    final settingsProvider = context.watch<PlatformSettingsProvider>();
-    final outputPath = settingsProvider.settings.outputPath ?? '';
+    final settingsProvider = context.read<PlatformSettingsProvider>();
+    final outputPath = context.select<PlatformSettingsProvider, String>(
+      (s) => s.settings.outputPath ?? '',
+    );
 
     final estSize = provider.totalEstimatedDownloadSize;
     final String sizeLabel = estSize > 0
@@ -556,7 +567,7 @@ class _MobileVideoConfigurationWidgetState
                       variant: AeroButtonVariant.ghost,
                       icon: const Icon(Symbols.folder_rounded, size: 16),
                       text: outputPath.isNotEmpty
-                          ? outputPath.split(RegExp(r'[\\/]')).last
+                          ? outputPath.split(_pathSeparatorRegex).last
                           : 'Select Destination Folder',
                       tooltip: outputPath,
                       onPressed: () async {

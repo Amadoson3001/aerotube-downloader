@@ -225,7 +225,11 @@ class MobileDownloadProvider extends ChangeNotifier
 
   bool get isInitialized => _isInitialized;
   int get maxConcurrentDownloads => _maxConcurrentDownloads;
-  int get activeDownloadsCount => activeDownloads.length;
+  int get activeDownloadsCount => activeDownloadIds.length;
+  DownloadItem? get firstActiveDownload {
+    final ids = activeDownloadIds;
+    return ids.isEmpty ? null : activeDownloadById(ids.first);
+  }
   int get runningDownloadsCount => _downloads
       .where((d) => isRunningDownloadStatus(d.status))
       .length;

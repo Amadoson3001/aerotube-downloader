@@ -59,7 +59,7 @@ class _AppState extends State<App> with TickerProviderStateMixin {
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (!_hasAnimatedIn) {
+      if (!PlatformUtils.isMobile && !_hasAnimatedIn) {
         _entranceController.forward();
         _hasAnimatedIn = true;
       }

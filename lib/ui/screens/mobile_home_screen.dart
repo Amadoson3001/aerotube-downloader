@@ -1,5 +1,4 @@
 import 'package:material_symbols_icons/symbols.dart';
-import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -140,6 +139,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen> {
     final url = _urlController.text.trim();
     if (url.isEmpty) return;
 
+    FocusManager.instance.primaryFocus?.unfocus();
     final videoProvider = context.read<VideoProvider>();
     final settings = context.read<PlatformSettingsProvider>();
     videoProvider.setPreferredQuality(settings.defaultQuality);
@@ -185,131 +185,198 @@ class _MobileHomeScreenState extends State<MobileHomeScreen> {
           );
 
     return SafeArea(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // ── Top bar: AeroTube wordmark + StatusPill + avatar ───────────
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                const _AeroTubeWordmark(),
-                const Spacer(),
-                const _TopBarStatusPill(),
-                const SizedBox(width: AeroSpace.sm),
-                const _TopBarAvatar(),
-              ],
-            ),
-          ),
-
-          // ── Idle layout: positioned in upper-middle (~35% from top) ────
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                // Ensure composer sits ~35% from the top so it stays above keyboard
-                final topSpacing = max(16.0, constraints.maxHeight * 0.10);
-
-                return SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(
-                    parent: AlwaysScrollableScrollPhysics(),
-                  ),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      minHeight: constraints.maxHeight,
-                    ),
-                    child: IntrinsicHeight(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 20),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            SizedBox(height: topSpacing),
-
-                            // Headline 28 w800: "Download anything,\ncleanly."
-                            Text(
-                              'Download anything,\ncleanly.',
-                              style: AeroText.headline.copyWith(
-                                fontSize: 28,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.6,
-                                height: 1.15,
-                                color: colors.onSurface,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: AeroSpace.xs + 2),
-
-                            // Subtitle bodySm muted: "Paste a link. Pick a format."
-                            Text(
-                              'Paste a link. Pick a format.',
-                              style: AeroText.bodySm.copyWith(
-                                color: colors.onSurfaceMuted,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: AeroSpace.xl),
-
-                            // Composer (UrlComposer): 56dp, radius xl, H27 privacy rule strictly preserved
-                            UrlComposer(
-                              controller: _urlController,
-                              onChanged: (_) {
-                                final vp = context.read<VideoProvider>();
-                                if (vp.hasError && !vp.hasVideo && !vp.isLoading) {
-                                  vp.clear();
-                                }
-                              },
-                              onFetch: _handleFetch,
-                              onCancel: () =>
-                                  context.read<VideoProvider>().cancelFetch(),
-                              isLoading: isLoading,
-                              statusMessage: loadingStatus.isNotEmpty
-                                  ? loadingStatus
-                                  : null,
-                              errorMessage: errorMessage,
-                              hintText: 'Paste a video URL…',
-                              showPasteButton: true,
-                              showFetchButton: true,
-                            ),
-
-                            // Recent section: top 3 most recent downloads (tap = open/re-open)
-                            if (recentDownloads.isNotEmpty) ...[
-                              SectionHeader(
-                                title: 'Recent',
-                                margin: const EdgeInsets.only(
-                                  top: AeroSpace.xxl,
-                                  bottom: AeroSpace.sm,
-                                ),
-                              ),
-                              ...recentDownloads
-                                  .take(3)
-                                  .map(
-                                    (item) => _RecentDownloadTile(item: item),
-                                  ),
-                            ],
-
-                            const Spacer(),
-
-                            // Cookie/auth StatusPill row
-                            const Padding(
-                              padding: EdgeInsets.symmetric(
-                                vertical: AeroSpace.lg,
-                              ),
-                              child: Center(child: _CookieAuthStatusPill()),
-                            ),
-                          ],
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 600),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final compact = constraints.maxHeight < 450;
+              final roomy =
+                  constraints.maxWidth > 350 &&
+                  MediaQuery.textScalerOf(context).scale(14) <= 18;
+              return ListView(
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: _AeroTubeWordmark(),
+                          ),
                         ),
                       ),
+                      const SizedBox(width: 8),
+                      if (roomy) const _TopBarStatusPill(),
+                      const SizedBox(width: 8),
+                      const _TopBarAvatar(),
+                    ],
+                  ),
+                  SizedBox(
+                    height: compact
+                        ? 12
+                        : recentDownloads.isEmpty
+                        ? 64
+                        : 28,
+                  ),
+                  SizedBox(
+                    height: compact ? 0 : 94,
+                    child: compact
+                        ? null
+                        : const Align(
+                            alignment: Alignment.topCenter,
+                            child: _DownloadWave(),
+                          ),
+                  ),
+                  Text(
+                    'New download',
+                    textAlign: TextAlign.center,
+                    style: AeroText.headline.copyWith(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.7,
+                      color: colors.onSurface,
                     ),
                   ),
-                );
-              },
-            ),
+                  const SizedBox(height: 18),
+                  UrlComposer(
+                    controller: _urlController,
+                    onChanged: (_) {
+                      final vp = context.read<VideoProvider>();
+                      if (vp.hasError && !vp.hasVideo && !vp.isLoading) {
+                        vp.clear();
+                      }
+                    },
+                    onFetch: _handleFetch,
+                    onCancel: () => context.read<VideoProvider>().cancelFetch(),
+                    isLoading: isLoading,
+                    statusMessage: loadingStatus.isNotEmpty
+                        ? loadingStatus
+                        : null,
+                    errorMessage: errorMessage,
+                    hintText: 'Video or playlist link',
+                    showPasteButton: true,
+                    showFetchButton: true,
+                  ),
+
+                  if (recentDownloads.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
+                      child: Text(
+                        'You can also share a link to AeroTube from YouTube or your browser.',
+                        textAlign: TextAlign.center,
+                        style: AeroText.bodySm.copyWith(
+                          color: colors.onSurfaceMuted,
+                          height: 1.5,
+                        ),
+                      ),
+                    )
+                  else ...[
+                    const SizedBox(height: 24),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Recent downloads',
+                            style: AeroText.titleSm.copyWith(
+                              color: colors.onSurface,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => context
+                              .read<NavigationProvider>()
+                              .switchToLibrary(),
+                          child: const Text('See all'),
+                        ),
+                      ],
+                    ),
+                    for (final item in recentDownloads.take(3))
+                      _RecentDownloadTile(item: item),
+                  ],
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 18),
+                    child: Center(child: _CookieAuthStatusPill()),
+                  ),
+                ],
+              );
+            },
           ),
-        ],
+        ),
       ),
     );
   }
+}
+
+/// A single painted waveform flanks the download symbol.
+class _DownloadWave extends StatelessWidget {
+  const _DownloadWave();
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.aero;
+    return Center(
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _WavePainter(colors.primary),
+          child: SizedBox(
+            width: 260,
+            height: 76,
+            child: Center(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.primarySoft,
+                  shape: BoxShape.circle,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(15),
+                  child: Icon(
+                    Symbols.download_rounded,
+                    size: 38,
+                    color: colors.primary,
+                    weight: 600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WavePainter extends CustomPainter {
+  final Color color;
+  const _WavePainter(this.color);
+  @override
+  void paint(Canvas canvas, Size size) {
+    const heights = [12, 24, 16, 34, 50, 28, 14, 22, 10, 16, 6];
+    final center = size.center(Offset.zero);
+    final paint = Paint()
+      ..strokeWidth = 4
+      ..strokeCap = StrokeCap.round;
+    for (var i = 0; i < heights.length; i++) {
+      paint.color = color.withValues(alpha: .86 - i * .065);
+      final dy = heights[i] / 2;
+      for (final sign in [-1, 1]) {
+        final x = center.dx + sign * (44 + i * 8);
+        canvas.drawLine(
+          Offset(x, center.dy - dy),
+          Offset(x, center.dy + dy),
+          paint,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WavePainter oldDelegate) => oldDelegate.color != color;
 }
 
 /// App wordmark for the mobile top bar.
@@ -461,6 +528,10 @@ class _TopBarAvatar extends StatelessWidget {
                       profileImageUrl,
                       width: 34,
                       height: 34,
+                      cacheWidth: (34 * MediaQuery.devicePixelRatioOf(context))
+                          .round(),
+                      cacheHeight: (34 * MediaQuery.devicePixelRatioOf(context))
+                          .round(),
                       fit: BoxFit.cover,
                       errorBuilder: (_, __, ___) => Icon(
                         Symbols.person_rounded,
@@ -490,12 +561,12 @@ class _RecentDownloadTile extends StatelessWidget {
   const _RecentDownloadTile({required this.item});
 
   String _formatBadge() {
-    if (item.audioOnly) return 'MP3';
+    if (item.audioOnly) return 'Audio';
     if (item.videoQuality != null && item.videoQuality!.trim().isNotEmpty) {
       final q = item.videoQuality!.trim();
-      return q.toLowerCase().contains('mp4') ? q : '$q MP4';
+      return q;
     }
-    return '1080p MP4';
+    return 'Video';
   }
 
   Future<void> _handleTap(BuildContext context) async {
@@ -521,8 +592,8 @@ class _RecentDownloadTile extends StatelessWidget {
           children: [
             ThumbnailTile(
               imageUrl: item.thumbnailUrl,
-              width: 72,
-              height: 40.5,
+              width: 88,
+              height: 49.5,
               borderRadius: AeroRadius.smBorderRadius,
             ),
             const SizedBox(width: AeroSpace.sm + 2),
@@ -555,7 +626,7 @@ class _RecentDownloadTile extends StatelessWidget {
                       _formatBadge(),
                       style: AeroText.caption.copyWith(
                         color: colors.onSurfaceMuted,
-                        fontSize: 10,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -564,7 +635,7 @@ class _RecentDownloadTile extends StatelessWidget {
               ),
             ),
             const SizedBox(width: AeroSpace.xs),
-            Icon(Symbols.check_circle_rounded, color: colors.success, size: 18),
+            Icon(Symbols.play_circle_rounded, color: colors.primary, size: 26),
           ],
         ),
       ),
@@ -638,10 +709,7 @@ class MobileInitializationOverlay extends StatelessWidget {
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              AppLogo(size: 120)
-                  .animate()
-                  .fadeIn(duration: 220.ms, curve: Curves.easeOutQuart)
-                  .scale(begin: const Offset(0.9, 0.9), curve: Curves.easeOutQuart),
+              AppLogo(size: 120),
               const SizedBox(height: 32),
               Text(
                 'YouTube Downloader',

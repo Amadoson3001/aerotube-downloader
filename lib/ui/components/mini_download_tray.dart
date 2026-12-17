@@ -12,6 +12,29 @@ import '../../providers/mobile_download_provider.dart';
 import '../../providers/navigation_provider.dart';
 import '../components/aero_progress.dart';
 
+typedef _TraySnapshot = ({
+  String id,
+  String title,
+  DownloadStatus status,
+  double progress,
+  double speed,
+  bool audioOnly,
+  String? videoQuality,
+});
+
+_TraySnapshot? _snapshotFirst(DownloadItem? d) {
+  if (d == null) return null;
+  return (
+    id: d.id,
+    title: d.title,
+    status: d.status,
+    progress: d.progress,
+    speed: d.speed,
+    audioOnly: d.audioOnly,
+    videoQuality: d.videoQuality,
+  );
+}
+
 /// Persistent 56 dp mini download tray docked above bottom nav (on Android / mobile)
 /// or docked at the bottom of the main content column (on Windows / desktop).
 ///
@@ -22,57 +45,26 @@ class MiniDownloadTray extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Widget trayChild;
-    final bool isEmpty;
-
+    final _TraySnapshot? topItem;
     if (PlatformUtils.isMobile) {
-      final activeDownloads = context
-          .select<MobileDownloadProvider, List<DownloadItem>>(
-            (p) => p.activeDownloads,
-          );
-      isEmpty = activeDownloads.isEmpty;
-      if (isEmpty) {
-        trayChild = const SizedBox.shrink(key: ValueKey('tray-empty'));
-      } else {
-        final topItem = activeDownloads.first;
-        trayChild = _TrayContent(
-          key: const ValueKey('tray-active'),
-          item: topItem,
-          onPause: () {
-            context.read<MobileDownloadProvider>().pauseDownload(topItem.id);
-          },
-          onResume: () {
-            context.read<MobileDownloadProvider>().resumeDownload(topItem.id);
-          },
-          onCancel: () {
-            context.read<MobileDownloadProvider>().cancelDownload(topItem.id);
-          },
-        );
-      }
+      topItem = context.select<MobileDownloadProvider, _TraySnapshot?>(
+        (p) => _snapshotFirst(p.firstActiveDownload),
+      );
     } else {
-      final activeDownloads = context
-          .select<DownloadProvider, List<DownloadItem>>(
-            (p) => p.activeDownloads,
-          );
-      isEmpty = activeDownloads.isEmpty;
-      if (isEmpty) {
-        trayChild = const SizedBox.shrink(key: ValueKey('tray-empty'));
-      } else {
-        final topItem = activeDownloads.first;
-        trayChild = _TrayContent(
-          key: const ValueKey('tray-active'),
-          item: topItem,
-          onPause: () {
-            context.read<DownloadProvider>().pauseDownload(topItem.id);
-          },
-          onResume: () {
-            context.read<DownloadProvider>().resumeDownload(topItem.id);
-          },
-          onCancel: () {
-            context.read<DownloadProvider>().cancelDownload(topItem.id);
-          },
-        );
-      }
+      topItem = context.select<DownloadProvider, _TraySnapshot?>(
+        (p) => _snapshotFirst(p.firstActiveDownload),
+      );
+    }
+
+    final Widget trayChild;
+    if (topItem == null) {
+      trayChild = const SizedBox.shrink(key: ValueKey('tray-empty'));
+    } else {
+      trayChild = _TrayContent(
+        key: const ValueKey('tray-active'),
+        item: topItem,
+        isMobile: PlatformUtils.isMobile,
+      );
     }
 
     final duration = appMotionDuration(context, AppMotion.medium);
@@ -80,54 +72,62 @@ class MiniDownloadTray extends StatelessWidget {
       return trayChild;
     }
 
-    return ClipRect(
-      child: AnimatedSize(
-        duration: duration,
-        curve: AppMotion.emphasized,
+    // Size and opacity share one timeline, including when the last item exits.
+    return AnimatedSwitcher(
+      duration: duration,
+      switchInCurve: AppMotion.emphasized,
+      switchOutCurve: AppMotion.emphasized,
+      layoutBuilder: (current, previous) => Stack(
         alignment: Alignment.bottomCenter,
-        clipBehavior: Clip.hardEdge,
-        child: AnimatedSwitcher(
-          duration: duration,
-          switchInCurve: AppMotion.decelerate,
-          switchOutCurve: AppMotion.accelerate,
-          layoutBuilder: (current, previous) => Stack(
-            alignment: Alignment.bottomCenter,
-            clipBehavior: Clip.hardEdge,
-            children: [
-              ...previous,
-              if (current != null) current,
-            ],
-          ),
-          transitionBuilder: (child, animation) => FadeTransition(
-            opacity: animation,
-            child: SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(0, 0.25),
-                end: Offset.zero,
-              ).animate(animation),
-              child: child,
-            ),
-          ),
-          child: trayChild,
-        ),
+        children: [
+          for (final child in previous)
+            IgnorePointer(child: ExcludeSemantics(child: child)),
+          if (current != null) current,
+        ],
       ),
+      transitionBuilder: (child, animation) => SizeTransition(
+        sizeFactor: animation,
+        alignment: Alignment.topCenter,
+        child: FadeTransition(opacity: animation, child: child),
+      ),
+      child: trayChild,
     );
   }
 }
 
 class _TrayContent extends StatelessWidget {
-  final DownloadItem item;
-  final VoidCallback onPause;
-  final VoidCallback onResume;
-  final VoidCallback onCancel;
+  final _TraySnapshot item;
+  final bool isMobile;
 
   const _TrayContent({
     super.key,
     required this.item,
-    required this.onPause,
-    required this.onResume,
-    required this.onCancel,
+    required this.isMobile,
   });
+
+  void _pause(BuildContext context) {
+    if (isMobile) {
+      context.read<MobileDownloadProvider>().pauseDownload(item.id);
+    } else {
+      context.read<DownloadProvider>().pauseDownload(item.id);
+    }
+  }
+
+  void _resume(BuildContext context) {
+    if (isMobile) {
+      context.read<MobileDownloadProvider>().resumeDownload(item.id);
+    } else {
+      context.read<DownloadProvider>().resumeDownload(item.id);
+    }
+  }
+
+  void _cancel(BuildContext context) {
+    if (isMobile) {
+      context.read<MobileDownloadProvider>().cancelDownload(item.id);
+    } else {
+      context.read<DownloadProvider>().cancelDownload(item.id);
+    }
+  }
 
   String _formatSubtitle() {
     final speed = item.speed > 0
@@ -158,6 +158,9 @@ class _TrayContent extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.aero;
     final isPaused = item.status == DownloadStatus.paused;
+    final isQueued =
+        item.status == DownloadStatus.queued ||
+        item.status == DownloadStatus.pending;
 
     return Material(
       color: colors.surface1,
@@ -166,7 +169,7 @@ class _TrayContent extends StatelessWidget {
           context.read<NavigationProvider>().switchToLibrary();
         },
         child: Container(
-          height: 56,
+          constraints: const BoxConstraints(minHeight: 56),
           decoration: BoxDecoration(
             border: Border(
               top: BorderSide(color: colors.outline, width: 0.5),
@@ -174,19 +177,26 @@ class _TrayContent extends StatelessWidget {
             ),
           ),
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              // Thin progress line at the very top of the tray
+              // Thin progress line at the very top of the tray.
+              // Keep determinate 0.0 for paused/queued items so idle queues
+              // don't spin a continuous 60/120fps indeterminate shimmer.
               AeroProgress(
-                value: isPaused
+                value: (isPaused || isQueued)
                     ? item.progress
                     : (item.progress > 0 ? item.progress : null),
                 height: 2.0,
                 color: isPaused ? colors.warning : colors.primary,
                 backgroundColor: colors.surface3.withValues(alpha: 0.3),
               ),
-              Expanded(
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 53),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
                   child: Row(
                     children: [
                       // Status or download icon
@@ -201,6 +211,7 @@ class _TrayContent extends StatelessWidget {
                       // Title and status line
                       Expanded(
                         child: Column(
+                          mainAxisSize: MainAxisSize.min,
                           mainAxisAlignment: MainAxisAlignment.center,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -241,7 +252,8 @@ class _TrayContent extends StatelessWidget {
                               : Symbols.pause_rounded,
                           color: colors.onSurfaceMuted,
                         ),
-                        onPressed: isPaused ? onResume : onPause,
+                        onPressed: () =>
+                            isPaused ? _resume(context) : _pause(context),
                       ),
                       // Cancel button
                       IconButton(
@@ -256,7 +268,7 @@ class _TrayContent extends StatelessWidget {
                           Symbols.close_rounded,
                           color: colors.onSurfaceMuted,
                         ),
-                        onPressed: onCancel,
+                        onPressed: () => _cancel(context),
                       ),
                     ],
                   ),

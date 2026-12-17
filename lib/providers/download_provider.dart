@@ -430,6 +430,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
     return _cachedDownloads!;
   }
 
+  DownloadItem? get firstActiveDownload => _activeDownloads.firstOrNull;
   int get activeCount => _activeDownloads.length;
   int get activeRunningCount => _activeDownloads
       .where((i) => isRunningDownloadStatus(i.status))

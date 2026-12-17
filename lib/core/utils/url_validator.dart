@@ -13,6 +13,36 @@ class UrlValidator {
   /// Legacy alias kept for any external callers.
   static const Set<String> allowedHosts = youtubeHosts;
 
+  static final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1f\x7f]');
+  static final RegExp _ipv4Pattern = RegExp(
+    r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$',
+  );
+  static final RegExp _listParamPattern = RegExp(r'[?&]list=([^&#\s]+)');
+
+  /// Non-throwing fast validation check for interactive UI (avoids throwing
+  /// and capturing stack traces on every keystroke).
+  static bool isValid(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty || trimmed.startsWith('-')) return false;
+    if (_controlCharsPattern.hasMatch(trimmed)) return false;
+
+    final candidate =
+        _looksLikeSchemelessHost(trimmed) ? 'https://$trimmed' : trimmed;
+    final uri = Uri.tryParse(candidate);
+    if (uri == null || !uri.hasScheme || !uri.hasAuthority || uri.host.isEmpty) {
+      return false;
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') return false;
+    final host = uri.host.toLowerCase();
+    if (!host.contains('.') ||
+        host.contains(' ') ||
+        isDisallowedLocalOrPrivateHost(host)) {
+      return false;
+    }
+    return true;
+  }
+
   /// Validates that [url] is a well-formed http(s) URL yt-dlp can attempt.
   /// Any host is accepted — yt-dlp supports hundreds of extractors.
   static String validate(String url) {
@@ -21,7 +51,7 @@ class UrlValidator {
     if (trimmed.startsWith('-')) {
       throw UrlValidationException('URL must not start with a dash');
     }
-    if (RegExp(r'[\x00-\x1f\x7f]').hasMatch(trimmed)) {
+    if (_controlCharsPattern.hasMatch(trimmed)) {
       throw UrlValidationException('URL contains invalid control characters');
     }
 
@@ -52,7 +82,7 @@ class UrlValidator {
     if (h == 'localhost' || h.endsWith('.localhost') || h == '::1' || h == '[::1]') {
       return true;
     }
-    final ipv4Match = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(h);
+    final ipv4Match = _ipv4Pattern.firstMatch(h);
     if (ipv4Match != null) {
       final a = int.tryParse(ipv4Match.group(1)!) ?? -1;
       final b = int.tryParse(ipv4Match.group(2)!) ?? -1;
@@ -226,7 +256,7 @@ class UrlValidator {
       return list != null && list.isNotEmpty;
     }
     // Last resort: real `list=<value>` (not just the substring `list=`).
-    final match = RegExp(r'[?&]list=([^&#\s]+)').firstMatch(lower);
+    final match = _listParamPattern.firstMatch(lower);
     return match != null && match.group(1)!.isNotEmpty;
   }
 }

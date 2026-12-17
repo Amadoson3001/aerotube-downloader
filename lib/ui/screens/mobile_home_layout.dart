@@ -75,6 +75,11 @@ class MobileShell extends StatelessWidget {
     final colors = context.aero;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isTabletOrWide = screenWidth >= 600;
+    void selectTab(int index) {
+      if (index == currentIndex) return;
+      FocusManager.instance.primaryFocus?.unfocus();
+      navigationProvider.setIndex(index);
+    }
 
     // C8: On Home (index 0) back exits the app. On secondary tabs, back returns to Home first.
     return PopScope(
@@ -82,41 +87,25 @@ class MobileShell extends StatelessWidget {
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
         if (navigationProvider.currentIndex != 0) {
-          navigationProvider.setIndex(0);
+          selectTab(0);
         } else {
           SystemNavigator.pop();
         }
       },
       child: Scaffold(
         backgroundColor: colors.bg,
-        body: isTabletOrWide
-            ? Row(
-                children: [
-                  _MobileNavigationRail(
-                    currentIndex: currentIndex,
-                    onDestinationSelected: navigationProvider.setIndex,
-                    isExpanded: screenWidth >= 1024,
-                  ),
-                  Expanded(
-                    child: Column(
-                      children: [
-                        Expanded(
-                          child: AeroTabTransitionStack(
-                            index: currentIndex,
-                            duration: appMotionDuration(
-                              context,
-                              AppMotion.medium,
-                            ),
-                            children: screens,
-                          ),
-                        ),
-                        const MiniDownloadTray(),
-                      ],
-                    ),
-                  ),
-                ],
-              )
-            : Column(
+        body: Row(
+          children: [
+            if (isTabletOrWide)
+              _MobileNavigationRail(
+                currentIndex: currentIndex,
+                onDestinationSelected: selectTab,
+                isExpanded: screenWidth >= 1024,
+              ),
+            // Keep the same element when rotation adds or removes the rail.
+            Expanded(
+              key: const ValueKey('mobile-content'),
+              child: Column(
                 children: [
                   Expanded(
                     child: AeroTabTransitionStack(
@@ -125,16 +114,15 @@ class MobileShell extends StatelessWidget {
                       children: screens,
                     ),
                   ),
-                  // Persistent 56 dp mini download tray docked directly above the bottom navigation bar
-                  const MiniDownloadTray(),
+                  const RepaintBoundary(child: MiniDownloadTray()),
                 ],
               ),
+            ),
+          ],
+        ),
         bottomNavigationBar: isTabletOrWide
             ? null
-            : _AeroBottomNavBar(
-                currentIndex: currentIndex,
-                onTap: navigationProvider.setIndex,
-              ),
+            : _AeroBottomNavBar(currentIndex: currentIndex, onTap: selectTab),
       ),
     );
   }
@@ -159,19 +147,19 @@ class _AeroBottomNavBar extends StatelessWidget {
     // Active download badge count
     final activeCount = PlatformUtils.isAndroid
         ? context.select<MobileDownloadProvider, int>(
-            (p) => p.activeDownloads.length,
+            (p) => p.activeDownloadsCount,
           )
         : context.select<DownloadProvider, int>((p) => p.activeCount);
 
     return Container(
-      height: 64.0 + bottomPadding,
-      padding: EdgeInsets.only(bottom: bottomPadding),
+      constraints: BoxConstraints(minHeight: 64 + bottomPadding),
+      padding: EdgeInsets.only(top: 6, bottom: bottomPadding + 6),
       decoration: BoxDecoration(
         color: colors.surface1,
         border: Border(top: BorderSide(color: colors.outline, width: 0.5)),
       ),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: List.generate(_destinations.length, (index) {
           final item = _destinations[index];
           final isSelected = currentIndex == index;
@@ -189,6 +177,7 @@ class _AeroBottomNavBar extends StatelessWidget {
                 splashColor: colors.primarySoft,
                 highlightColor: Colors.transparent,
                 child: Center(
+                  heightFactor: 1,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -231,6 +220,7 @@ class _AeroBottomNavBar extends StatelessWidget {
                       // Label always visible at 11 sp (AeroText.caption)
                       Text(
                         item.label,
+                        textAlign: TextAlign.center,
                         style: AeroText.caption.copyWith(
                           fontSize: 11,
                           fontWeight: isSelected
@@ -271,14 +261,12 @@ class _MobileNavigationRail extends StatelessWidget {
 
     final activeCount = PlatformUtils.isAndroid
         ? context.select<MobileDownloadProvider, int>(
-            (p) => p.activeDownloads.length,
+            (p) => p.activeDownloadsCount,
           )
         : context.select<DownloadProvider, int>((p) => p.activeCount);
 
-    final motion = appMotionDuration(context, AppMotion.medium);
-    return AnimatedContainer(
-      duration: motion,
-      curve: AppMotion.emphasized,
+    // The label layout changes at the same breakpoint as the width.
+    return Container(
       width: isExpanded ? 200 : 72,
       decoration: BoxDecoration(
         color: colors.surface1,
@@ -341,14 +329,17 @@ class _MobileNavigationRail extends StatelessWidget {
                       child: AnimatedContainer(
                         duration: appMotionDuration(context, AppMotion.short),
                         curve: AppMotion.emphasized,
-                        height: 48,
+                        constraints: const BoxConstraints(minHeight: 48),
                         decoration: BoxDecoration(
                           color: isSelected
                               ? colors.primarySoft
                               : Colors.transparent,
                           borderRadius: AeroRadius.mdBorderRadius,
                         ),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
                         child: Row(
                           mainAxisAlignment: isExpanded
                               ? MainAxisAlignment.start

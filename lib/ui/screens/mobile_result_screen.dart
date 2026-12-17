@@ -402,7 +402,12 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final videoProvider = context.watch<VideoProvider>();
+    final videoProvider = context.read<VideoProvider>();
+    final showVideo = context.select<VideoProvider, bool>(
+      (p) => p.hasVideo || p.isLoading || p.hasError,
+    );
+    // Playlist rows are rendered here, while video controls subscribe directly.
+    if (!showVideo) context.watch<VideoProvider>();
     final aero = context.aero;
 
     return PopScope(
@@ -413,10 +418,7 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
           videoProvider.cancelFetch();
         }
       },
-      child:
-          videoProvider.hasVideo ||
-              videoProvider.isLoading ||
-              videoProvider.hasError
+      child: showVideo
           ? MobileVideoConfigurationWidget(
               onDownload: _startDownload,
               onClear: () {
