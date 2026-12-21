@@ -1,6 +1,7 @@
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -8,6 +9,9 @@ import '../../core/theme/tokens/typography.dart';
 import 'aero_density.dart';
 
 /// Segmented control for choosing Video or Audio.
+///
+/// The selection pill slides with a velocity-preserving spring (RTL aware)
+/// and selection changes emit a haptic tick.
 class AeroSegmentedControl extends StatelessWidget {
   final bool isAudio;
   final ValueChanged<bool> onChanged;
@@ -23,11 +27,20 @@ class AeroSegmentedControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final aero = context.aero;
+    final policy = resolveAeroMotionPolicy(context);
     final effectiveDensity = AeroDensity.resolve(context, density);
     final isCompact = effectiveDensity.isCompact;
     final height = isCompact ? 38.0 : 44.0;
-    final duration = appMotionDuration(context, AppMotion.medium);
+    final duration = policy.scale(AppMotion.medium);
     final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final baseSpring = policy.style.spring;
+    final indicatorSpring = AeroSpringSpec(
+      stiffness: baseSpring.stiffness,
+      // Keep a little overshoot elasticity while limiting edge clipping.
+      dampingRatio: baseSpring.dampingRatio < 0.7
+          ? 0.7
+          : baseSpring.dampingRatio,
+    );
 
     return Container(
       height: height,
@@ -42,21 +55,28 @@ class AeroSegmentedControl extends StatelessWidget {
         children: [
           Positioned.fill(
             child: IgnorePointer(
-              child: FractionallySizedBox(
-                alignment: AlignmentDirectional.centerStart,
-                widthFactor: 0.5,
-                child: AnimatedSlide(
-                  offset: isAudio ? Offset(isRtl ? -1 : 1, 0) : Offset.zero,
-                  duration: duration,
-                  curve: AppMotion.emphasized,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: aero.primarySoft,
-                      borderRadius: BorderRadius.circular(AeroRadius.md - 3),
-                      border: Border.all(color: aero.primary, width: 1.0),
+              child: AeroSpringBuilder(
+                value: isAudio ? 1.0 : 0.0,
+                spring: indicatorSpring,
+                builder: (context, position, _) {
+                  return FractionallySizedBox(
+                    alignment: AlignmentDirectional.centerStart,
+                    widthFactor: 0.5,
+                    child: FractionalTranslation(
+                      translation: Offset(
+                        (isRtl ? -1.0 : 1.0) * position,
+                        0,
+                      ),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: aero.primarySoft,
+                          borderRadius: BorderRadius.circular(AeroRadius.md - 3),
+                          border: Border.all(color: aero.primary, width: 1.0),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
+                  );
+                },
               ),
             ),
           ),
@@ -67,7 +87,10 @@ class AeroSegmentedControl extends StatelessWidget {
                   label: 'Video',
                   icon: Symbols.videocam_rounded,
                   isSelected: !isAudio,
-                  onTap: () => onChanged(false),
+                  onTap: () {
+                    if (isAudio) AeroHaptics.selection(context);
+                    onChanged(false);
+                  },
                   aero: aero,
                   isCompact: isCompact,
                   duration: duration,
@@ -78,7 +101,10 @@ class AeroSegmentedControl extends StatelessWidget {
                   label: 'Audio',
                   icon: Symbols.audiotrack_rounded,
                   isSelected: isAudio,
-                  onTap: () => onChanged(true),
+                  onTap: () {
+                    if (!isAudio) AeroHaptics.selection(context);
+                    onChanged(true);
+                  },
                   aero: aero,
                   isCompact: isCompact,
                   duration: duration,

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -221,7 +222,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     }
                   },
                   itemBuilder: (context, index) {
-                    return _buildPage(_pages[index], colors);
+                    return _buildPage(
+                      _pages[index],
+                      colors,
+                      isActive: index == _currentPage,
+                    );
                   },
                 ),
               ),
@@ -231,20 +236,27 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: List.generate(_pages.length, (index) {
                   final isActive = index == _currentPage;
-                  final duration = appMotionDuration(
-                    context,
-                    const Duration(milliseconds: 250),
-                  );
-                  return AnimatedContainer(
-                    duration: duration,
-                    curve: AppMotion.emphasized,
-                    margin: const EdgeInsets.symmetric(horizontal: 4),
-                    width: isActive ? 24 : 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: isActive ? colors.primary : colors.outlineStrong,
-                      borderRadius: AeroRadius.fullBorderRadius,
-                    ),
+                  return AeroSpringBuilder(
+                    value: isActive ? 1.0 : 0.0,
+                    minValue: 0.0,
+                    maxValue: 1.0,
+                    clampOutput: true,
+                    builder: (context, progress, _) {
+                      final eased = progress.clamp(0.0, 1.0);
+                      return Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 4),
+                        width: 8 + 16 * eased,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: Color.lerp(
+                            colors.outlineStrong,
+                            colors.primary,
+                            eased,
+                          ),
+                          borderRadius: AeroRadius.fullBorderRadius,
+                        ),
+                      );
+                    },
                   );
                 }),
               ),
@@ -273,7 +285,11 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     );
   }
 
-  Widget _buildPage(_OnboardingPageData page, AeroColors colors) {
+  Widget _buildPage(
+    _OnboardingPageData page,
+    AeroColors colors, {
+    bool isActive = true,
+  }) {
     return LayoutBuilder(
       builder: (context, constraints) => SingleChildScrollView(
         padding: const EdgeInsets.symmetric(
@@ -287,11 +303,16 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               double.infinity,
             ),
           ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-          // Large icon in violet glow circle
-          Container(
+          child: MotionReveal(
+            key: ValueKey('onboarding-reveal-${page.title}-$isActive'),
+            animateOnMount: isActive,
+            duration: AppMotion.long,
+            offsetY: 18,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                // Large icon in violet glow circle
+                Container(
             width: 96,
             height: 96,
             decoration: BoxDecoration(
@@ -353,7 +374,8 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               onRequest: _requestNotifications,
             ),
           ],
-        ],
+              ],
+            ),
           ),
         ),
       ),

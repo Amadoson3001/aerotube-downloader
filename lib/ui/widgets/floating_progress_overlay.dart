@@ -201,30 +201,6 @@ class _DownloadRowSnapshot {
 }
 
 @immutable
-class _CompactSnapshot {
-  const _CompactSnapshot({
-    required this.activeCount,
-    required this.hasValidActive,
-    required this.progress,
-  });
-
-  final int activeCount;
-  final bool hasValidActive;
-  final double progress;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is _CompactSnapshot &&
-          activeCount == other.activeCount &&
-          hasValidActive == other.hasValidActive &&
-          progress == other.progress;
-
-  @override
-  int get hashCode => Object.hash(activeCount, hasValidActive, progress);
-}
-
-@immutable
 class _ToolSnapshot {
   const _ToolSnapshot({
     required this.isYtdlpBusy,
@@ -770,108 +746,6 @@ class _ToolProgressSection extends StatelessWidget {
                 ),
               ),
           ],
-        );
-      },
-    );
-  }
-}
-
-/// A simpler inline widget for showing download progress in a smaller space
-class CompactDownloadProgress extends StatelessWidget {
-  final bool showWhenEmpty;
-
-  const CompactDownloadProgress({super.key, this.showWhenEmpty = false});
-
-  @override
-  Widget build(BuildContext context) {
-    return Selector<DownloadProvider, _CompactSnapshot>(
-      selector: (_, p) {
-        final activeCount = p.activeCount;
-        final first = p.firstActiveDownload;
-        final hasValidActive = first != null;
-        final progress = first?.progress.clamp(0.0, 1.0) ?? 0.0;
-        return _CompactSnapshot(
-          activeCount: activeCount,
-          hasValidActive: hasValidActive,
-          progress: progress,
-        );
-      },
-      shouldRebuild: (prev, next) => prev != next,
-      builder: (context, snap, _) {
-        if (snap.activeCount == 0 && !showWhenEmpty) {
-          return const SizedBox.shrink();
-        }
-
-        final theme = Theme.of(context);
-
-        return RepaintBoundary(
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 150),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.primary.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Icon(
-                  Symbols.download_rounded,
-                  color: theme.colorScheme.primary,
-                  size: 16,
-                ),
-                const SizedBox(width: 8),
-                if (snap.hasValidActive) ...[
-                  RepaintBoundary(
-                    child: SizedBox(
-                      width: 60,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
-                        child: LinearProgressIndicator(
-                          value: snap.progress,
-                          backgroundColor: theme.colorScheme.onSurface
-                              .withValues(alpha: 0.1),
-                          valueColor: AlwaysStoppedAnimation<Color>(
-                            theme.colorScheme.primary,
-                          ),
-                          minHeight: 4,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      '${(snap.progress * 100).toStringAsFixed(0)}%',
-                      style: TextStyle(
-                        color: theme.colorScheme.primary,
-                        fontSize: 11,
-                        fontWeight: FontWeight.bold,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
-                    ),
-                  ),
-                ] else ...[
-                  Flexible(
-                    child: Text(
-                      'No active downloads',
-                      style: TextStyle(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.5,
-                        ),
-                        fontSize: 11,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
         );
       },
     );

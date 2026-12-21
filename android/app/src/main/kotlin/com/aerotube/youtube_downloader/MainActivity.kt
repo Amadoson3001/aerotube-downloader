@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
@@ -66,6 +67,38 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_CODE_BATTERY_OPT = 7101
         private const val REQUEST_CODE_INSTALL_UNKNOWN = 7102
         private const val REQUEST_CODE_STORAGE = 7103
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableHighRefreshRate()
+    }
+
+    private fun enableHighRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val currentMode = currentDisplay.mode
+            val bestMode = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+            if (bestMode != null && bestMode.modeId != currentMode.modeId) {
+                window.attributes = window.attributes.apply {
+                    preferredDisplayModeId = bestMode.modeId
+                }
+                Log.d(TAG, "Enabled high refresh rate mode: ${bestMode.refreshRate}Hz")
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Could not enable high refresh rate mode", e)
+        }
     }
 
     private fun isInstallPermissionGranted(): Boolean {

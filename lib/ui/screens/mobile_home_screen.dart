@@ -1,10 +1,8 @@
 import 'package:material_symbols_icons/symbols.dart';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'package:provider/provider.dart';
 
-import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
@@ -19,7 +17,6 @@ import '../../providers/platform_settings_provider.dart';
 import '../../providers/video_provider.dart';
 import '../../services/core/file_action_service.dart';
 import '../components/components.dart';
-import '../widgets/app_logo.dart';
 import 'mobile_result_screen.dart';
 
 /// Minimalist mobile home screen following AeroTube redesign spec section 7.1.
@@ -685,176 +682,5 @@ class _CookieAuthStatusPill extends StatelessWidget {
         },
       );
     }
-  }
-}
-
-/// Mobile initialization overlay (preserved for background initialization sequences).
-class MobileInitializationOverlay extends StatelessWidget {
-  final PlatformSettingsProvider settingsProvider;
-
-  const MobileInitializationOverlay({
-    super.key,
-    required this.settingsProvider,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-
-    return Container(
-      color: theme.colorScheme.surface,
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              AppLogo(size: 120),
-              const SizedBox(height: 32),
-              Text(
-                'YouTube Downloader',
-                style: theme.textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Initializing application...',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurface.withValues(alpha: 0.6),
-                ),
-              ),
-              const SizedBox(height: 40),
-              _buildProgressStep(
-                context,
-                icon: Symbols.check_circle_rounded,
-                title: 'Loading settings',
-                isComplete: true,
-              ),
-              const SizedBox(height: 12),
-              _buildProgressStep(
-                context,
-                icon: Symbols.terminal_rounded,
-                title: 'Checking yt-dlp',
-                isLoading: true,
-              ),
-              const SizedBox(height: 12),
-              _buildProgressStep(
-                context,
-                icon: Symbols.movie_rounded,
-                title: 'Checking FFmpeg',
-                isPending: true,
-              ),
-              const SizedBox(height: 32),
-              Container(
-                width: 150,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.primary.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(2),
-                ),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: AnimatedContainer(
-                    duration: appMotionDuration(
-                      context,
-                      const Duration(milliseconds: 220),
-                    ),
-                    curve: Curves.easeOutCubic,
-                    width: 100,
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          theme.colorScheme.primary,
-                          theme.colorScheme.primary.withValues(alpha: 0.5),
-                        ],
-                      ),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-              ).animate().fadeIn(
-                duration: appMotionDuration(context, 220.ms),
-                curve: Curves.easeOutQuart,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildProgressStep(
-    BuildContext context, {
-    required IconData icon,
-    required String title,
-    bool isComplete = false,
-    bool isLoading = false,
-    bool isPending = false,
-  }) {
-    final theme = Theme.of(context);
-
-    Color iconColor;
-    Widget trailing;
-
-    if (isComplete) {
-      iconColor = Colors.green;
-      trailing = const Icon(
-        Symbols.check_rounded,
-        color: Colors.green,
-        size: 20,
-      );
-    } else if (isLoading) {
-      iconColor = theme.colorScheme.primary;
-      trailing = SizedBox(
-        width: 16,
-        height: 16,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          color: theme.colorScheme.primary,
-        ),
-      );
-    } else {
-      iconColor = theme.colorScheme.onSurface.withValues(alpha: 0.3);
-      trailing = const SizedBox(width: 20);
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      decoration: BoxDecoration(
-        color: isLoading
-            ? theme.colorScheme.primary.withValues(alpha: 0.05)
-            : isComplete
-            ? Colors.green.withValues(alpha: 0.05)
-            : theme.colorScheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: isLoading
-              ? theme.colorScheme.primary.withValues(alpha: 0.2)
-              : isComplete
-              ? Colors.green.withValues(alpha: 0.2)
-              : theme.colorScheme.onSurface.withValues(alpha: 0.1),
-        ),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, color: iconColor, size: 20),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              title,
-              style: TextStyle(
-                color: isPending
-                    ? theme.colorScheme.onSurface.withValues(alpha: 0.4)
-                    : theme.colorScheme.onSurface,
-                fontWeight: isLoading ? FontWeight.w600 : FontWeight.normal,
-                fontSize: 14,
-              ),
-            ),
-          ),
-          trailing,
-        ],
-      ),
-    );
   }
 }

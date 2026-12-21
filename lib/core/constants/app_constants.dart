@@ -67,6 +67,8 @@ class AppConstants {
   static const String prefAmoledDark = 'amoled_dark';
   static const String prefAccentColor = 'accent_color';
   static const String prefEnableAnimations = 'enable_animations';
+  static const String prefMotionStyle = 'motion_style';
+  static const String prefEnableHaptics = 'enable_haptics';
   static const String prefEnableCookies = 'enable_cookies';
   static const String prefCookiePath = 'cookie_path';
   static const String prefCookieBrowser = 'cookie_browser';

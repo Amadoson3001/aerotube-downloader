@@ -1,11 +1,13 @@
-import 'package:material_symbols_icons/symbols.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter/services.dart';
+import 'package:material_symbols_icons/symbols.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/motion/motion.dart';
+import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
@@ -14,23 +16,18 @@ import '../../core/utils/error_helper.dart';
 import '../../core/utils/platform_utils.dart';
 import '../../providers/download_provider.dart';
 import '../../providers/mobile_download_provider.dart';
-import '../../providers/navigation_provider.dart';
 import '../../providers/platform_settings_provider.dart';
 import '../../providers/tool_update_provider.dart';
 import '../../providers/update_provider.dart';
 import '../../services/core/android_storage_service.dart';
 import '../../services/core/logging_service.dart';
 import '../components/aero_button.dart';
-import '../components/aero_chip.dart';
 import '../components/aero_density.dart';
 import '../components/aero_dialog.dart';
 import '../components/aero_snack.dart';
-import '../components/aero_text_field.dart';
 import '../components/component_gallery_screen.dart';
 import '../components/empty_state.dart';
-import '../components/section_header.dart';
 import '../components/settings_row.dart';
-import '../components/status_pill.dart';
 import '../widgets/app_logo.dart';
 import '../widgets/bug_report_dialog.dart';
 import '../widgets/error_details_dialog.dart';
@@ -40,27 +37,20 @@ import '../widgets/update_dialog.dart';
 
 part 'settings_rows.dart';
 
-/// Redesigned AeroTube Settings Screen following Section 7.5 of the Redesign Spec.
-///
-/// Features:
-/// - Max width 720 px on Windows (centered)
-/// - Search field at top of Settings for quick filtering across all settings
-/// - Groups with [SectionHeader]:
-///   1. Tools (yt-dlp and FFmpeg versions, updates, and advanced options)
-///   2. Account
-///   3. Downloads (folder, quality, concurrency, naming, subtitles, storage permission)
-///   4. Appearance (theme, animations toggle, density)
-///   5. Notifications & Background (notifications, SponsorBlock, unrestricted battery, OEM autostart, archive)
-///   6. Advanced (logs viewer, export logs, bug report, Component Gallery entry, logging toggle)
-///   7. About (App logo, app version, updater)
-/// - Destructive actions (Log out, Clear history) styled as danger ghost buttons confirming via [AeroDialog]
-/// - All tiles styled using [SettingsRow] and Aero design tokens
+/// Searchable settings grouped by task on mobile and desktop.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
+
+typedef _SettingsVisibility = ({
+  bool isAndroid,
+  bool enableCookies,
+  bool isYouTubeLoggedIn,
+  bool isAggressiveOem,
+});
 
 class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
@@ -117,15 +107,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   @override
   Widget build(BuildContext context) {
     final visibility = context
-        .select<
-          PlatformSettingsProvider,
-          ({
-            bool isAndroid,
-            bool enableCookies,
-            bool isYouTubeLoggedIn,
-            bool isAggressiveOem,
-          })
-        >(
+        .select<PlatformSettingsProvider, _SettingsVisibility>(
           (p) => (
             isAndroid: p.isAndroid,
             enableCookies: p.enableCookies,
@@ -133,260 +115,201 @@ class _SettingsScreenState extends State<SettingsScreen>
             isAggressiveOem: p.isAggressiveOem,
           ),
         );
-    final isDesktop = !PlatformUtils.isMobile;
-    final rows = _buildVisibleRows(context, visibility);
-    final rowIndices = <Key, int>{
-      for (var i = 0; i < rows.length; i++)
-        ValueKey('settings_item_${rows[i].id}'): i,
-    };
-
-    Widget body = CustomScrollView(
-      key: const PageStorageKey('settings_scroll'),
-      controller: _scrollController,
-      // Prepare nearby rows before they enter the viewport. Visited rows are
-      // retained by _RetainedSettingsRow, so reversing direction reuses them.
-      scrollCacheExtent: const ScrollCacheExtent.viewport(1),
-      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      slivers: [
-        SliverPadding(
-          padding: EdgeInsets.symmetric(
-            horizontal: isDesktop ? AeroSpace.xxl : AeroSpace.lg,
-            vertical: AeroSpace.lg,
-          ),
-          sliver: SliverList.builder(
-            itemCount: rows.length,
-            findChildIndexCallback: (key) => rowIndices[key],
-            itemBuilder: (context, index) => _RetainedSettingsRow(
-              key: ValueKey('settings_item_${rows[index].id}'),
-              row: rows[index],
-            ),
-          ),
-        ),
-      ],
-    );
-
-    if (isDesktop) {
-      body = Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 860),
-          child: body,
+    final query = _searchFilter.toLowerCase();
+    final groups = <Widget>[];
+    void section(
+      String title,
+      IconData icon,
+      List<_SettingItemSpec> items, {
+      bool collapsible = true,
+      String alias = '',
+      Widget? footer,
+    }) {
+      final matches =
+          title.toLowerCase().contains(query) || alias.contains(query);
+      final visible = matches
+          ? items
+          : items.where((item) => item.matches(query)).toList();
+      if (visible.isEmpty) return;
+      groups.add(
+        _SettingsSectionGroup(
+          key: ValueKey(title),
+          title: title,
+          icon: icon,
+          items: visible,
+          collapsible: collapsible && query.isEmpty,
+          footer: footer,
         ),
       );
     }
 
-    return ColoredBox(
-      color: context.aero.bg,
-      child: SafeArea(
-        child: Stack(
-          children: [
-            body,
-            const RepaintBoundary(
-              child: FloatingProgressOverlay(showDownloadProgress: false),
-            ),
-          ],
-        ),
-      ),
+    section(
+      'Downloads',
+      Symbols.download_rounded,
+      _getDownloadsSpecs(),
+      collapsible: false,
     );
-  }
+    section(
+      'Motion & feedback',
+      Symbols.animation_rounded,
+      _getAppearanceSpecs(),
+      alias: 'appearance',
+    );
+    section(
+      'Files & history',
+      Symbols.folder_rounded,
+      _getFileSpecs(visibility),
+    );
+    section(
+      'YouTube account',
+      Symbols.account_circle_rounded,
+      _getAccountSpecs(visibility),
+    );
+    section(
+      'Background & notifications',
+      Symbols.notifications_rounded,
+      _getBackgroundSpecs(visibility),
+    );
+    section('Download engines', Symbols.tune_rounded, _getToolsSpecs());
+    section('Diagnostics', Symbols.bug_report_rounded, _getAdvancedSpecs());
+    section(
+      'About & updates',
+      Symbols.info_rounded,
+      _getAboutSpecs(),
+      footer: Builder(builder: _buildAboutFooter),
+    );
 
-  Widget _buildHeader(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(top: AeroSpace.xs, bottom: AeroSpace.xs),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+    final showTheme = _themeSetting.matches(query);
+    if (groups.isEmpty && !showTheme) {
+      groups.add(
+        Padding(
+          padding: const EdgeInsets.only(top: AeroSpace.xxl),
+          child: EmptyState(
+            icon: Symbols.search_off_rounded,
+            title: 'No settings found',
+            description: 'No results for "$_searchFilter"',
+            actionLabel: 'Clear search',
+            onAction: _clearSearch,
+          ),
+        ),
+      );
+    }
+
+    final tools = <Widget>[
+      const SizedBox(height: 20),
+      const Text('Settings', style: AeroText.headline),
+      const SizedBox(height: 16),
+      _SettingsSearchField(
+        controller: _searchController,
+        onChanged: _filter,
+        onClear: _clearSearch,
+      ),
+      if (showTheme) Builder(builder: _themeSetting.builder),
+    ];
+
+    final content = SafeArea(
+      child: Stack(
         children: [
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Settings',
-                  style: AeroText.headline.copyWith(
-                    fontWeight: FontWeight.w800,
-                    color: context.aero.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Personalize downloads, appearance, and tools',
-                  style: AeroText.bodySm.copyWith(
-                    color: context.aero.onSurfaceMuted,
-                  ),
-                ),
-              ],
+          Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1000),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final wide = constraints.maxWidth >= 800;
+                  final list = CustomScrollView(
+                    key: const PageStorageKey('settings_scroll'),
+                    controller: _scrollController,
+                    scrollCacheExtent: const ScrollCacheExtent.viewport(0.25),
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    slivers: [
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          wide ? 0 : 18,
+                          0,
+                          wide ? 24 : 18,
+                          64,
+                        ),
+                        sliver: SliverList.list(
+                          children: [if (!wide) ...tools, ...groups],
+                        ),
+                      ),
+                    ],
+                  );
+                  if (!wide) return list;
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(
+                        width: 360,
+                        child: SingleChildScrollView(
+                          primary: false,
+                          padding: const EdgeInsets.symmetric(horizontal: 24),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: tools,
+                          ),
+                        ),
+                      ),
+                      Expanded(child: list),
+                    ],
+                  );
+                },
+              ),
             ),
           ),
-          if (PlatformUtils.isAndroid)
-            IconButton(
-              icon: Icon(
-                Symbols.home_rounded,
-                size: 22,
-                color: context.aero.onSurfaceMuted,
-              ),
-              tooltip: 'Home',
-              onPressed: () =>
-                  context.read<NavigationProvider>().switchToHome(),
-            ),
+          const RepaintBoundary(
+            child: FloatingProgressOverlay(showDownloadProgress: false),
+          ),
         ],
       ),
     );
-  }
-
-  Widget _buildSearchField(BuildContext context) {
-    return ValueListenableBuilder<TextEditingValue>(
-      valueListenable: _searchController,
-      builder: (context, value, _) {
-        return AeroTextField(
-          controller: _searchController,
-          hintText: 'Search settings…',
-          prefixIcon: const Icon(Symbols.search_rounded),
-          suffixIcon: value.text.isNotEmpty
-              ? IconButton(
-                  icon: const Icon(Symbols.close_rounded, size: 18),
-                  tooltip: 'Clear',
-                  onPressed: () {
-                    _searchController.clear();
-                    setState(() => _searchFilter = '');
-                  },
-                )
-              : null,
-          onChanged: (text) => setState(() => _searchFilter = text.trim()),
-        );
-      },
+    return Builder(
+      builder: (context) => ColoredBox(color: context.aero.bg, child: content),
     );
   }
 
-  List<_LazySettingsRow> _buildVisibleRows(
-    BuildContext context,
-    ({
-      bool isAndroid,
-      bool enableCookies,
-      bool isYouTubeLoggedIn,
-      bool isAggressiveOem,
-    })
-    visibility,
-  ) {
-    final q = _searchFilter.trim().toLowerCase();
-    final rows = <_LazySettingsRow>[
-      _WidgetSettingsRow('header', (ctx) => _buildHeader(ctx)),
-      _WidgetSettingsRow(
-        'search_gap',
-        (_) => const SizedBox(height: AeroSpace.lg),
-      ),
-      _WidgetSettingsRow('search', (ctx) => _buildSearchField(ctx)),
-    ];
-
-    final sections = <({String title, List<_SettingItemSpec> items})>[
-      (title: 'Tools', items: _getToolsSpecs()),
-      (title: 'Account', items: _getAccountSpecs(visibility)),
-      (title: 'Downloads', items: _getDownloadsSpecs(visibility)),
-      (title: 'Appearance', items: _getAppearanceSpecs()),
-      (
-        title: 'Notifications & Background',
-        items: _getBackgroundSpecs(visibility),
-      ),
-      (title: 'Advanced', items: _getAdvancedSpecs()),
-      (title: 'About', items: _getAboutSpecs()),
-    ];
-
-    var hasAnyMatch = false;
-    var hasAboutMatch = false;
-
-    for (final section in sections) {
-      // Filter lightweight metadata BEFORE constructing any row widget.
-      final matching = q.isEmpty
-          ? section.items
-          : section.items.where((spec) => spec.matches(q)).toList();
-      if (matching.isEmpty) continue;
-      hasAnyMatch = true;
-      if (section.title == 'About') hasAboutMatch = true;
-
-      rows.add(_SectionHeaderSettingsRow(section.title));
-      for (var i = 0; i < matching.length; i++) {
-        rows.add(
-          _CardItemSettingsRow(
-            spec: matching[i],
-            isFirst: i == 0,
-            isLast: i == matching.length - 1,
-          ),
-        );
-      }
-    }
-
-    if (!hasAnyMatch && q.isNotEmpty) {
-      rows.add(
-        _WidgetSettingsRow(
-          'empty',
-          (_) => Padding(
-            padding: const EdgeInsets.only(top: AeroSpace.xxl),
-            child: EmptyState(
-              icon: Symbols.search_off_rounded,
-              title: 'No Settings Found',
-              description: 'No settings match "$_searchFilter"',
-              actionLabel: 'Clear Filter',
-              onAction: () {
-                _searchController.clear();
-                setState(() => _searchFilter = '');
-              },
-            ),
-          ),
-        ),
-      );
-    } else if (hasAboutMatch) {
-      rows.add(
-        _WidgetSettingsRow(
-          'footer_gap',
-          (_) => const SizedBox(height: AeroSpace.xl),
-        ),
-      );
-      rows.add(_WidgetSettingsRow('footer', (ctx) => _buildAboutFooter(ctx)));
-    }
-
-    rows.add(
-      _WidgetSettingsRow(
-        'bottom_gap',
-        (_) => const SizedBox(height: AeroSpace.xxl * 2),
-      ),
-    );
-    return rows;
+  void _filter(String text) {
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    setState(() => _searchFilter = text.trim());
   }
 
-  List<_SettingItemSpec> _getAccountSpecs(
-    ({
-      bool isAndroid,
-      bool enableCookies,
-      bool isYouTubeLoggedIn,
-      bool isAggressiveOem,
-    })
-    visibility,
-  ) {
+  void _clearSearch() {
+    _searchController.clear();
+    _filter('');
+  }
+
+  static const _themeSetting = _SettingItemSpec(
+    id: 'theme_mode',
+    title: 'Theme',
+    description: 'Appearance, Auto, Light, Dark, AMOLED',
+    keywords: ['oled', 'black', 'system', 'mode', 'color', 'battery'],
+    builder: _buildThemePicker,
+  );
+
+  static Widget _buildThemePicker(BuildContext context) => const _ThemePicker();
+
+  List<_SettingItemSpec> _getAccountSpecs(_SettingsVisibility visibility) {
     return [
       _SettingItemSpec(
-        id: 'account_status',
-        title: 'Account Status',
-        description: 'YouTube session and cookie authentication status',
-        keywords: ['status', 'google', 'profile', 'auth', 'signed in', 'guest'],
-        builder: (_) => const _AccountStatusRow(),
-      ),
-      _SettingItemSpec(
-        id: 'youtube_login',
-        title: 'Sign in with YouTube',
-        description: 'Access members-only videos',
-        keywords: ['login', 'sign in', 'authenticate', 'webview', 'channel'],
-        builder: (ctx) => SettingsRow(
-          title: 'Sign in with YouTube',
-          subtitle: 'Access members-only videos',
-          icon: Symbols.login_rounded,
-          onTap: () async {
-            final result = await Navigator.pushNamed(ctx, '/youtube_login');
-            if (result == true && ctx.mounted) {
-              await ctx
-                  .read<PlatformSettingsProvider>()
-                  .onYouTubeLoginComplete();
-            }
-          },
-        ),
+        id: 'youtube_account',
+        title: 'YouTube Account',
+        description: 'Sign in and manage YouTube session status',
+        keywords: [
+          'status',
+          'google',
+          'profile',
+          'auth',
+          'signed in',
+          'guest',
+          'login',
+          'sign in',
+          'authenticate',
+          'webview',
+          'channel',
+          'members',
+        ],
+        builder: (_) => const _YouTubeAccountRow(),
       ),
       if (!visibility.isAndroid)
         _SettingItemSpec(
@@ -405,12 +328,11 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
       _SettingItemSpec(
         id: 'enable_cookies',
-        title: 'Enable Cookies File',
+        title: 'Use a cookies file',
         description: 'Import Netscape format cookies.txt',
         keywords: ['cookies.txt', 'netscape', 'cookie', 'file'],
         builder: (_) => _SettingsSwitchRow(
-          title: 'Enable Cookies File',
-          subtitle: 'Import Netscape format cookies.txt',
+          title: 'Use a cookies file',
           icon: Symbols.file_copy_rounded,
           selector: (p) => p.enableCookies,
           onChanged: (p, v) => p.setEnableCookies(v),
@@ -430,57 +352,36 @@ class _SettingsScreenState extends State<SettingsScreen>
           title: 'Log out of YouTube',
           description: 'Disconnect YouTube account and remove active session',
           keywords: ['logout', 'sign out', 'disconnect', 'leave', 'remove'],
-          builder: (ctx) => Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: AeroSpace.lg,
-              vertical: AeroSpace.md,
-            ),
-            child: Row(
-              children: [
-                AeroButton.danger(
-                  text: 'Log out of YouTube',
-                  icon: const Icon(Symbols.logout_rounded, size: 16),
-                  density: AeroDensity.compact,
-                  onPressed: () =>
-                      _confirmLogout(ctx, ctx.read<PlatformSettingsProvider>()),
-                ),
-              ],
-            ),
+          builder: (ctx) => SettingsRow(
+            title: 'Log out of YouTube',
+            icon: Symbols.logout_rounded,
+            destructive: true,
+            onTap: () =>
+                _confirmLogout(ctx, ctx.read<PlatformSettingsProvider>()),
           ),
         ),
     ];
   }
 
-  List<_SettingItemSpec> _getDownloadsSpecs(
-    ({
-      bool isAndroid,
-      bool enableCookies,
-      bool isYouTubeLoggedIn,
-      bool isAggressiveOem,
-    })
-    visibility,
-  ) {
+  List<_SettingItemSpec> _getDownloadsSpecs() {
     return [
       _SettingItemSpec(
         id: 'download_location',
-        title: 'Download Location',
+        title: 'Download folder',
         description: 'Choose folder where downloaded media is saved',
-        keywords: ['folder', 'directory', 'path', 'save', 'storage', 'output'],
+        keywords: [
+          'location',
+          'directory',
+          'path',
+          'save',
+          'storage',
+          'output',
+        ],
         builder: (_) => const _DownloadLocationRow(),
       ),
-      if (visibility.isAndroid)
-        _SettingItemSpec(
-          id: 'storage_access',
-          title: 'Storage Access',
-          description: 'Manage public storage write permissions',
-          keywords: ['permission', 'storage', 'sd card', 'android', 'access'],
-          builder: (ctx) => _AndroidStoragePermissionTile(
-            provider: ctx.read<PlatformSettingsProvider>(),
-          ),
-        ),
       _SettingItemSpec(
         id: 'default_quality',
-        title: 'Default Quality',
+        title: 'Default quality',
         description: 'Preferred video resolution or audio-only preset',
         keywords: [
           'resolution',
@@ -495,7 +396,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
       _SettingItemSpec(
         id: 'default_subtitle_language',
-        title: 'Default Subtitle Language',
+        title: 'Default subtitles',
         description: 'Preferred subtitle language for downloads',
         keywords: [
           'subtitles',
@@ -509,8 +410,8 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
       _SettingItemSpec(
         id: 'concurrent_downloads',
-        title: 'Concurrent Downloads',
-        description: 'Max parallel background downloads',
+        title: 'Parallel downloads',
+        description: 'Max concurrent background downloads',
         keywords: [
           'concurrency',
           'parallel',
@@ -521,33 +422,28 @@ class _SettingsScreenState extends State<SettingsScreen>
         ],
         builder: (_) => const _ConcurrentDownloadsControl(),
       ),
-      _SettingItemSpec(
-        id: 'file_naming',
-        title: 'File Naming Pattern',
-        description: '%(title)s [%(resolution)s].%(ext)s',
-        keywords: [
-          'naming',
-          'filename',
-          'format',
-          'template',
-          'pattern',
-          'title',
-        ],
-        builder: (_) => const SettingsRow(
-          title: 'File Naming Pattern',
-          subtitle: '%(title)s [%(resolution)s].%(ext)s',
-          icon: Symbols.badge_rounded,
-          trailing: StatusPill(label: 'Standard', type: StatusPillType.neutral),
+    ];
+  }
+
+  List<_SettingItemSpec> _getFileSpecs(_SettingsVisibility visibility) {
+    return [
+      if (visibility.isAndroid)
+        _SettingItemSpec(
+          id: 'storage_access',
+          title: 'Storage access',
+          description: 'Manage public storage write permissions',
+          keywords: ['permission', 'storage', 'sd card', 'android', 'access'],
+          builder: (ctx) => _AndroidStoragePermissionTile(
+            provider: ctx.read<PlatformSettingsProvider>(),
+          ),
         ),
-      ),
       _SettingItemSpec(
         id: 'embed_thumbnail',
-        title: 'Embed Thumbnail',
+        title: 'Embed thumbnail',
         description: 'Add video thumbnail as cover artwork',
         keywords: ['cover', 'album art', 'image', 'picture', 'thumbnail'],
         builder: (_) => _SettingsSwitchRow(
-          title: 'Embed Thumbnail',
-          subtitle: 'Add video thumbnail as cover artwork',
+          title: 'Embed thumbnail',
           icon: Symbols.image_rounded,
           selector: (p) => p.embedThumbnail,
           onChanged: (p, v) => p.setEmbedThumbnail(v),
@@ -555,39 +451,65 @@ class _SettingsScreenState extends State<SettingsScreen>
       ),
       _SettingItemSpec(
         id: 'embed_metadata',
-        title: 'Embed Metadata',
+        title: 'Embed metadata',
         description: 'Include video details and tags in file metadata',
         keywords: ['tags', 'artist', 'description', 'info', 'metadata'],
         builder: (_) => _SettingsSwitchRow(
-          title: 'Embed Metadata',
-          subtitle: 'Include video details and tags in file metadata',
+          title: 'Embed metadata',
           icon: Symbols.info_rounded,
           selector: (p) => p.embedMetadata,
           onChanged: (p, v) => p.setEmbedMetadata(v),
         ),
       ),
       _SettingItemSpec(
+        id: 'sponsorblock',
+        title: 'SponsorBlock',
+        description: 'Skip sponsors and non-music segments automatically',
+        keywords: [
+          'skip',
+          'sponsors',
+          'segments',
+          'intro',
+          'outro',
+          'sponsorblock',
+        ],
+        builder: (_) => _SettingsSwitchRow(
+          title: 'SponsorBlock',
+          subtitle: 'Skip sponsors & non-music segments',
+          icon: Symbols.skip_next_rounded,
+          selector: (p) => p.sponsorBlockEnabled,
+          onChanged: (p, v) => p.setSponsorBlockEnabled(v),
+        ),
+      ),
+      _SettingItemSpec(
+        id: 'download_archive',
+        title: 'Skip existing downloads',
+        description: 'Track downloaded video IDs to avoid duplicate downloads',
+        keywords: [
+          'archive',
+          'duplicate',
+          'history',
+          're-download',
+          'skip existing',
+        ],
+        builder: (_) => _SettingsSwitchRow(
+          title: 'Skip existing downloads',
+          subtitle: 'Check the download archive for duplicates',
+          icon: Symbols.history_rounded,
+          selector: (p) => p.useDownloadArchive,
+          onChanged: (p, v) => p.setUseDownloadArchive(v),
+        ),
+      ),
+      _SettingItemSpec(
         id: 'clear_history',
-        title: 'Clear Download History',
+        title: 'Clear download history',
         description: 'Remove completed history items without deleting files',
         keywords: ['delete', 'remove', 'history', 'clean', 'clear'],
-        builder: (ctx) => Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AeroSpace.lg,
-            vertical: AeroSpace.md,
-          ),
-          child: Row(
-            children: [
-              Flexible(
-                child: AeroButton.danger(
-                  text: 'Clear download history',
-                  icon: const Icon(Symbols.delete_rounded, size: 16),
-                  density: AeroDensity.compact,
-                  onPressed: () => _confirmClearHistory(ctx),
-                ),
-              ),
-            ],
-          ),
+        builder: (ctx) => SettingsRow(
+          title: 'Clear download history',
+          icon: Symbols.delete_rounded,
+          destructive: true,
+          onTap: () => _confirmClearHistory(ctx),
         ),
       ),
     ];
@@ -596,59 +518,54 @@ class _SettingsScreenState extends State<SettingsScreen>
   List<_SettingItemSpec> _getAppearanceSpecs() {
     return [
       _SettingItemSpec(
-        id: 'theme_mode',
-        title: 'Theme Mode',
-        description: 'System, Light, Dark, or pure-black AMOLED theme',
-        keywords: [
-          'dark',
-          'light',
-          'oled',
-          'amoled',
-          'black',
-          'battery',
-          'system',
-          'mode',
-          'color',
-          'theme',
-        ],
-        builder: (_) => const _ThemeSegmentedRow(),
-      ),
-      _SettingItemSpec(
         id: 'enable_animations',
-        title: 'Enable Animations',
+        title: 'Animations',
         description: 'Linear transitions and loading animations',
         keywords: ['motion', 'transitions', 'reduce motion', 'animation'],
         builder: (_) => _SettingsSwitchRow(
-          title: 'Enable Animations',
-          subtitle: 'Linear transitions and loading animations',
+          title: 'Animations',
           icon: Symbols.animation_rounded,
           selector: (p) => p.enableAnimations,
           onChanged: (p, v) => p.setEnableAnimations(v),
         ),
       ),
       _SettingItemSpec(
-        id: 'interface_density',
-        title: 'Interface Density',
-        description: PlatformUtils.isMobile
-            ? 'Comfortable (Optimized for touch)'
-            : 'Compact (Optimized for pointer & keyboard)',
+        id: 'motion_style',
+        title: 'Motion Style',
+        description: 'Spring feel for buttons, tabs, lists, and transitions',
         keywords: [
-          'density',
-          'compact',
-          'comfortable',
-          'touch',
-          'scale',
-          'size',
+          'motion',
+          'spring',
+          'bounce',
+          'bouncy',
+          'subtle',
+          'extra bouncy',
+          'elastic',
+          'reduce motion',
+          'animation',
+          'style',
+          'feel',
         ],
-        builder: (_) => SettingsRow(
-          title: 'Interface Density',
-          subtitle: PlatformUtils.isMobile
-              ? 'Comfortable (Optimized for touch)'
-              : 'Compact (Optimized for pointer & keyboard)',
-          icon: Symbols.density_medium_rounded,
-          trailing: StatusPill.info(
-            label: PlatformUtils.isMobile ? 'Comfortable' : 'Compact',
-          ),
+        builder: (_) => const _MotionStyleRow(),
+      ),
+      _SettingItemSpec(
+        id: 'enable_haptics',
+        title: 'Haptics',
+        description: 'Tactile feedback for taps, selections, and completions',
+        keywords: [
+          'haptic',
+          'haptics',
+          'vibrate',
+          'vibration',
+          'feedback',
+          'tactile',
+          'touch',
+        ],
+        builder: (_) => _SettingsSwitchRow(
+          title: 'Haptics',
+          icon: Symbols.vibration_rounded,
+          selector: (p) => p.enableHaptics,
+          onChanged: (p, v) => p.setEnableHaptics(v),
         ),
       ),
     ];
@@ -688,49 +605,18 @@ class _SettingsScreenState extends State<SettingsScreen>
     ];
   }
 
-  List<_SettingItemSpec> _getBackgroundSpecs(
-    ({
-      bool isAndroid,
-      bool enableCookies,
-      bool isYouTubeLoggedIn,
-      bool isAggressiveOem,
-    })
-    visibility,
-  ) {
+  List<_SettingItemSpec> _getBackgroundSpecs(_SettingsVisibility visibility) {
     return [
       _SettingItemSpec(
         id: 'download_notifications',
-        title: 'Download Notifications',
+        title: 'Notifications',
         description: 'Show system alerts on download progress and completion',
         keywords: ['alerts', 'push', 'notifications', 'tray', 'background'],
         builder: (_) => _SettingsSwitchRow(
-          title: 'Download Notifications',
-          subtitle: 'Show system alerts on download progress and completion',
+          title: 'Notifications',
           icon: Symbols.notifications_rounded,
           selector: (p) => p.enableNotifications,
           onChanged: (p, v) => p.setEnableNotifications(v),
-        ),
-      ),
-      _SettingItemSpec(
-        id: 'sponsorblock',
-        title: 'SponsorBlock',
-        description:
-            'Automatically skip sponsored segments and non-music sections',
-        keywords: [
-          'skip',
-          'sponsors',
-          'segments',
-          'intro',
-          'outro',
-          'sponsorblock',
-        ],
-        builder: (_) => _SettingsSwitchRow(
-          title: 'SponsorBlock',
-          subtitle:
-              'Automatically skip sponsored segments and non-music sections',
-          icon: Symbols.skip_next_rounded,
-          selector: (p) => p.sponsorBlockEnabled,
-          onChanged: (p, v) => p.setSponsorBlockEnabled(v),
         ),
       ),
       if (visibility.isAndroid)
@@ -756,89 +642,73 @@ class _SettingsScreenState extends State<SettingsScreen>
           ],
           builder: (_) => const _OemAutostartRow(),
         ),
-      _SettingItemSpec(
-        id: 'download_archive',
-        title: 'Download Archive',
-        description: 'Track downloaded video IDs to avoid duplicate downloads',
-        keywords: [
-          'archive',
-          'duplicate',
-          'history',
-          're-download',
-          'skip existing',
-        ],
-        builder: (_) => _SettingsSwitchRow(
-          title: 'Download Archive',
-          subtitle: 'Track downloaded video IDs to avoid duplicate downloads',
-          icon: Symbols.history_rounded,
-          selector: (p) => p.useDownloadArchive,
-          onChanged: (p, v) => p.setUseDownloadArchive(v),
-        ),
-      ),
     ];
   }
 
   List<_SettingItemSpec> _getAdvancedSpecs() {
     return [
-      _SettingItemSpec(
-        id: 'component_gallery',
-        title: 'Component Gallery',
-        description: 'Interactive catalog of all Aero design system widgets',
-        keywords: ['components', 'gallery', 'design', 'tokens', 'debug', 'ui'],
-        builder: (ctx) => SettingsRow(
+      if (kDebugMode)
+        _SettingItemSpec(
+          id: 'component_gallery',
           title: 'Component Gallery',
-          subtitle: 'Interactive catalog of all Aero design system widgets',
-          icon: Symbols.widgets_rounded,
-          onTap: () => Navigator.push(
-            ctx,
-            MaterialPageRoute(builder: (_) => const ComponentGalleryScreen()),
+          description: 'Interactive catalog of all Aero design system widgets',
+          keywords: [
+            'components',
+            'gallery',
+            'design',
+            'tokens',
+            'debug',
+            'ui',
+          ],
+          builder: (ctx) => SettingsRow(
+            title: 'Component Gallery',
+            icon: Symbols.widgets_rounded,
+            onTap: () => Navigator.push(
+              ctx,
+              MaterialPageRoute(builder: (_) => const ComponentGalleryScreen()),
+            ),
           ),
         ),
-      ),
       _SettingItemSpec(
         id: 'view_logs',
-        title: 'View Logs',
+        title: 'View logs',
         description: 'Developer debugging logs and runtime events',
         keywords: ['logs', 'view', 'console', 'debug', 'errors', 'terminal'],
         builder: (ctx) => SettingsRow(
-          title: 'View Logs',
-          subtitle: 'Developer debugging logs and runtime events',
+          title: 'View logs',
           icon: Symbols.receipt_long_rounded,
           onTap: () => _showLogsViewer(ctx),
         ),
       ),
       _SettingItemSpec(
         id: 'export_logs',
-        title: 'Export Logs',
+        title: 'Export logs',
         description: 'Save or copy app.log for troubleshooting',
         keywords: ['export', 'save logs', 'copy', 'file', 'share'],
         builder: (ctx) => SettingsRow(
-          title: 'Export Logs',
-          subtitle: 'Save or copy app.log for troubleshooting',
+          title: 'Export logs',
           icon: Symbols.file_download_rounded,
           onTap: () => _exportLogs(ctx),
         ),
       ),
       _SettingItemSpec(
         id: 'report_bug',
-        title: 'Report a Bug',
+        title: 'Report a bug',
         description: 'Compile diagnostic report to file on GitHub',
         keywords: ['bug', 'report', 'issue', 'github', 'crash', 'problem'],
         builder: (ctx) => SettingsRow(
-          title: 'Report a Bug',
-          subtitle: 'Compile diagnostic report to file on GitHub',
+          title: 'Report a bug',
           icon: Symbols.pest_control_rounded,
           onTap: () => BugReportDialog.show(ctx),
         ),
       ),
       _SettingItemSpec(
         id: 'enable_logging',
-        title: 'Enable Logging',
+        title: 'Debug logging',
         description: 'Write debug information to file',
         keywords: ['logging', 'debug', 'trace', 'file'],
         builder: (_) => _SettingsSwitchRow(
-          title: 'Enable Logging',
-          subtitle: 'Write debug information to file',
+          title: 'Debug logging',
           icon: Symbols.bug_report_rounded,
           selector: (p) => p.enableLogging,
           onChanged: (p, v) => p.setEnableLogging(v),
@@ -878,80 +748,164 @@ class _SettingsScreenState extends State<SettingsScreen>
     required VoidCallback onInstall,
     required VoidCallback onAdvanced,
   }) {
+    final colors = context.aero;
+    final isMobile = PlatformUtils.isMobile;
     final bundled = state.tool == ToolType.ffmpeg && PlatformUtils.isAndroid;
     String subtitle;
-    StatusPill pill;
+    Color? iconColor;
+    Color statusColor = colors.onSurfaceMuted;
+    String statusLabel = 'Ready';
 
     if (state.isBusy) {
-      subtitle = state.statusMessage ?? 'Operation in progress…';
-      pill = const StatusPill(
-        label: 'Updating…',
-        type: StatusPillType.info,
-        showSpinner: true,
-      );
+      subtitle = state.statusMessage ?? 'Updating…';
+      iconColor = colors.info;
+      statusColor = colors.info;
+      statusLabel = 'Updating';
     } else if (state.status == ToolUpdateStatus.error) {
-      subtitle = 'Error encountered. Tap to inspect.';
-      pill = StatusPill.danger(
-        label: 'Error',
-        onTap: () {
-          final parsed = ErrorHelper.parse(state.errorMessage ?? 'Tool error');
-          ErrorDetailsDialog.show(
-            context,
-            error: parsed,
-            customTitle: '$toolName Error',
-            onRetry: onCheckUpdate,
-          );
-        },
-      );
+      subtitle = 'Error — tap to inspect';
+      iconColor = colors.danger;
+      statusColor = colors.danger;
+      statusLabel = 'Error';
     } else if (bundled && state.isAvailable) {
-      subtitle = 'Bundled with AeroTube';
-      pill = const StatusPill(label: 'Ready', type: StatusPillType.success);
+      subtitle = 'Bundled';
+      iconColor = colors.success;
+      statusColor = colors.success;
+      statusLabel = 'Ready';
     } else if (bundled) {
-      subtitle = 'Bundled FFmpeg availability pending';
-      pill = const StatusPill(label: 'Pending', type: StatusPillType.info);
+      subtitle = 'Pending';
+      iconColor = null;
+      statusColor = colors.info;
+      statusLabel = 'Pending';
     } else if (state.hasUpdate) {
-      subtitle = PlatformUtils.isMobile
-          ? 'v${state.latestVersion} available'
-          : 'New release available: v${state.latestVersion}';
-      pill = StatusPill.warning(label: 'Update v${state.latestVersion}');
+      subtitle = 'v${state.latestVersion} available';
+      iconColor = colors.warning;
+      statusColor = colors.warning;
+      statusLabel = 'Update';
     } else if (state.currentVersion != null || version != null) {
       final v = state.currentVersion ?? version;
-      subtitle = 'Installed: v$v';
-      pill = StatusPill.success(label: 'v$v');
+      subtitle = 'v$v';
+      iconColor = colors.success;
+      statusColor = colors.success;
+      statusLabel = 'Ready';
     } else {
-      subtitle = 'Not installed or not detected';
-      pill = const StatusPill.warning(label: 'Not installed');
+      subtitle = 'Not installed';
+      iconColor = colors.warning;
+      statusColor = colors.warning;
+      statusLabel = 'Missing';
     }
 
-    Widget actionButton;
-    if (state.isBusy) {
-      actionButton = AeroButton.tonal(
-        text: 'Cancel',
-        height: 32,
-        density: AeroDensity.compact,
-        onPressed: onCancel,
-      );
-    } else if (state.hasUpdate) {
-      actionButton = AeroButton.primary(
-        text: 'Update',
-        height: 32,
-        density: AeroDensity.compact,
-        onPressed: onUpdate,
-      );
-    } else if (!state.isAvailable) {
-      actionButton = AeroButton.primary(
-        text: 'Install',
-        height: 32,
-        density: AeroDensity.compact,
-        onPressed: onInstall,
-      );
+    Widget trailing;
+    if (isMobile) {
+      if (state.isBusy) {
+        trailing = GestureDetector(
+          onTap: onCancel,
+          child: SettingsStatusDot(label: 'Cancel', color: colors.info),
+        );
+      } else if (state.status == ToolUpdateStatus.error) {
+        trailing = GestureDetector(
+          onTap: () {
+            final parsed = ErrorHelper.parse(
+              state.errorMessage ?? 'Tool error',
+            );
+            ErrorDetailsDialog.show(
+              context,
+              error: parsed,
+              customTitle: '$toolName Error',
+              onRetry: onCheckUpdate,
+            );
+          },
+          child: SettingsStatusDot(label: 'Error', color: colors.danger),
+        );
+      } else if (state.hasUpdate) {
+        trailing = AeroButton.primary(
+          text: 'Update',
+          height: 28,
+          density: AeroDensity.compact,
+          onPressed: onUpdate,
+        );
+      } else if (!state.isAvailable && !bundled) {
+        trailing = AeroButton.primary(
+          text: 'Install',
+          height: 28,
+          density: AeroDensity.compact,
+          onPressed: onInstall,
+        );
+      } else {
+        trailing = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Tooltip(
+              message: bundled
+                  ? 'Check FFmpeg availability'
+                  : 'Check $toolName for updates',
+              child: InkWell(
+                borderRadius: AeroRadius.smBorderRadius,
+                onTap: state.isBusy ? null : onCheckUpdate,
+                child: SizedBox(
+                  width: 32,
+                  height: 32,
+                  child: Icon(
+                    Symbols.refresh_rounded,
+                    size: 18,
+                    color: colors.onSurfaceMuted,
+                  ),
+                ),
+              ),
+            ),
+            Icon(
+              Symbols.chevron_right_rounded,
+              size: 18,
+              color: colors.onSurfaceFaint,
+            ),
+          ],
+        );
+      }
     } else {
-      actionButton = AeroButton.tonal(
-        text: 'Check',
-        height: 32,
-        density: AeroDensity.compact,
-        isLoading: state.status == ToolUpdateStatus.checking,
-        onPressed: onCheckUpdate,
+      final Widget actionButton;
+      if (state.isBusy) {
+        actionButton = AeroButton.tonal(
+          text: 'Cancel',
+          height: 28,
+          density: AeroDensity.compact,
+          onPressed: onCancel,
+        );
+      } else if (state.hasUpdate) {
+        actionButton = AeroButton.primary(
+          text: 'Update',
+          height: 28,
+          density: AeroDensity.compact,
+          onPressed: onUpdate,
+        );
+      } else if (!state.isAvailable && !bundled) {
+        actionButton = AeroButton.primary(
+          text: 'Install',
+          height: 28,
+          density: AeroDensity.compact,
+          onPressed: onInstall,
+        );
+      } else {
+        actionButton = AeroButton.tonal(
+          text: 'Check',
+          height: 28,
+          density: AeroDensity.compact,
+          isLoading: state.status == ToolUpdateStatus.checking,
+          onPressed: onCheckUpdate,
+        );
+      }
+
+      trailing = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SettingsStatusDot(label: statusLabel, color: statusColor),
+          const SizedBox(width: AeroSpace.sm),
+          actionButton,
+          const SizedBox(width: 4),
+          Icon(
+            Symbols.chevron_right_rounded,
+            size: 18,
+            color: colors.onSurfaceFaint,
+          ),
+        ],
       );
     }
 
@@ -959,59 +913,9 @@ class _SettingsScreenState extends State<SettingsScreen>
       title: toolName,
       subtitle: subtitle,
       icon: icon,
-      padding: PlatformUtils.isMobile
-          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 12)
-          : null,
-      trailing: Wrap(
-        spacing: AeroSpace.sm,
-        runSpacing: AeroSpace.xs,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        alignment: WrapAlignment.end,
-        children: [
-          if (!PlatformUtils.isMobile) ...[
-            pill,
-            actionButton,
-          ] else if (bundled)
-            IconButton.filledTonal(
-              tooltip: 'Check FFmpeg availability',
-              onPressed: state.isBusy ? null : onCheckUpdate,
-              icon: const Icon(Symbols.refresh_rounded, size: 20),
-            )
-          else
-            IconButton.filledTonal(
-              tooltip: state.isBusy
-                  ? 'Cancel $toolName update'
-                  : state.hasUpdate
-                  ? 'Update $toolName'
-                  : !state.isAvailable
-                  ? 'Install $toolName'
-                  : 'Check $toolName for updates',
-              onPressed: state.isBusy
-                  ? onCancel
-                  : state.hasUpdate
-                  ? onUpdate
-                  : !state.isAvailable
-                  ? onInstall
-                  : onCheckUpdate,
-              icon: Icon(
-                state.isBusy
-                    ? Symbols.close_rounded
-                    : state.hasUpdate
-                    ? Symbols.system_update_alt_rounded
-                    : !state.isAvailable
-                    ? Symbols.download_rounded
-                    : Symbols.refresh_rounded,
-                size: 20,
-              ),
-            ),
-          const SizedBox(width: AeroSpace.xs),
-          IconButton(
-            icon: const Icon(Symbols.more_vert_rounded, size: 18),
-            tooltip: 'Advanced Settings',
-            onPressed: onAdvanced,
-          ),
-        ],
-      ),
+      iconColor: iconColor,
+      onTap: onAdvanced,
+      trailing: trailing,
     );
   }
 
@@ -1065,19 +969,20 @@ class _SettingsScreenState extends State<SettingsScreen>
     return Center(
       child: Column(
         children: [
-          const AppLogo(size: 72, useAnimations: false, showGlow: false),
-          const SizedBox(height: AeroSpace.md),
-          Text(
-            'AeroTube v$_appVersion',
-            style: AeroText.bodySm.copyWith(
-              color: colors.onSurfaceMuted,
-              fontWeight: FontWeight.w600,
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: const AppLogo(
+              size: 36,
+              useAnimations: false,
+              showGlow: false,
             ),
           ),
-          const SizedBox(height: AeroSpace.xs),
+          const SizedBox(height: 8),
           Text(
-            'Clean, focused media downloader',
-            style: AeroText.caption.copyWith(color: colors.onSurfaceFaint),
+            _appVersion.isNotEmpty ? 'AeroTube $_appVersion' : 'AeroTube',
+            style: AeroText.caption.copyWith(
+              color: colors.onSurfaceFaint.withValues(alpha: 0.7),
+            ),
           ),
         ],
       ),
@@ -1158,7 +1063,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             size: 20,
           ),
         ),
-        titleText: 'Clear Download History?',
+        titleText: 'Clear download history?',
         content: Text(
           'This will remove all downloaded entries from your history list. Files on disk will remain untouched.',
           style: AeroText.bodySm.copyWith(
@@ -1292,6 +1197,11 @@ class _SettingsScreenState extends State<SettingsScreen>
         );
       },
     );
+  }
+
+  String _shortSubtitleLanguageLabel(String code) {
+    if (code == 'auto') return 'Auto';
+    return _subtitleLanguageLabel(code);
   }
 
   String _subtitleLanguageLabel(String code) {
@@ -1653,12 +1563,13 @@ class _AndroidStoragePermissionTileState
 
   @override
   Widget build(BuildContext context) {
-    final title = _granted ? 'Storage Access' : 'Grant Storage Access';
-    final subtitle = _checking
+    final colors = context.aero;
+    final title = _granted ? 'Storage access' : 'Grant storage access';
+    final String? subtitle = _checking
         ? 'Checking permission…'
         : _granted
-        ? 'Public Downloads folder is writable'
-        : 'Allow All files access so downloads save to Downloads/AeroTube';
+        ? null
+        : 'Allow All files access to save downloads';
 
     return SettingsRow(
       title: title,
@@ -1666,121 +1577,109 @@ class _AndroidStoragePermissionTileState
       icon: _granted
           ? Symbols.sd_storage_rounded
           : Symbols.warning_amber_rounded,
-      iconColor: _granted ? context.aero.primary : Colors.amber.shade700,
+      iconColor: _granted ? colors.success : colors.warning,
       trailing: (_requesting || _checking)
           ? const SizedBox(
-              width: 18,
-              height: 18,
+              width: 16,
+              height: 16,
               child: CircularProgressIndicator(strokeWidth: 2),
             )
-          : StatusPill(
-              label: _granted ? 'Granted' : 'Action Required',
-              type: _granted ? StatusPillType.success : StatusPillType.warning,
+          : SettingsStatusDot(
+              label: _granted ? 'Granted' : 'Required',
+              color: _granted ? colors.success : colors.warning,
+              showChevron: !_granted,
             ),
       onTap: _requesting ? null : _request,
     );
   }
 }
 
-/// Debounced concurrency control with Aero slider styling
-class _ConcurrentDownloadsControl extends StatefulWidget {
+/// Compact inline stepper control for concurrent downloads (1..6).
+class _ConcurrentDownloadsControl extends StatelessWidget {
   const _ConcurrentDownloadsControl();
 
   @override
-  State<_ConcurrentDownloadsControl> createState() =>
-      _ConcurrentDownloadsControlState();
-}
-
-class _ConcurrentDownloadsControlState
-    extends State<_ConcurrentDownloadsControl> {
-  double? _dragValue;
-
-  @override
   Widget build(BuildContext context) {
-    final persisted = context.select<PlatformSettingsProvider, int>(
-      (p) => p.maxConcurrentDownloads,
-    );
-    final displayed = (_dragValue ?? persisted.toDouble()).clamp(1.0, 6.0);
+    final count = context
+        .select<PlatformSettingsProvider, int>((p) => p.maxConcurrentDownloads)
+        .clamp(1, 6);
     final colors = context.aero;
+    final pillColor = colors.surface2;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: AeroSpace.lg,
-        vertical: AeroSpace.sm,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: colors.surface2,
-                  borderRadius: AeroRadius.smBorderRadius,
-                  border: Border.all(color: colors.outline, width: 1.0),
-                ),
-                alignment: Alignment.center,
-                child: Icon(
-                  Symbols.downloading_rounded,
-                  size: 20,
-                  color: colors.onSurface,
-                ),
-              ),
-              const SizedBox(width: AeroSpace.md),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Concurrent Downloads',
-                      style: AeroText.body.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${displayed.toInt()} simultaneous active downloads',
-                      style: AeroText.bodySm.copyWith(
-                        color: colors.onSurfaceMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: AeroSpace.sm),
-          Padding(
-            padding: const EdgeInsets.only(left: 48, right: 8),
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                activeTrackColor: colors.primary,
-                inactiveTrackColor: colors.surface3,
-                thumbColor: colors.primary,
-                overlayColor: colors.primaryGlow,
-                trackHeight: 4,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
-              ),
-              child: Slider(
-                value: displayed,
-                min: 1,
-                max: 6,
-                divisions: 5,
-                label: '${displayed.toInt()}',
-                onChanged: (v) => setState(() => _dragValue = v),
-                onChangeEnd: (v) {
-                  setState(() => _dragValue = null);
-                  context
-                      .read<PlatformSettingsProvider>()
-                      .setMaxConcurrentDownloads(v.toInt());
-                },
-              ),
+    Widget stepButton({
+      required IconData icon,
+      required bool enabled,
+      required String tooltip,
+      required VoidCallback onTap,
+    }) {
+      return Tooltip(
+        message: tooltip,
+        child: InkWell(
+          onTap: enabled
+              ? () {
+                  AeroHaptics.selection(context);
+                  onTap();
+                }
+              : null,
+          borderRadius: BorderRadius.circular(10),
+          child: SizedBox(
+            width: 38,
+            height: 40,
+            child: Icon(
+              icon,
+              size: 16,
+              color: enabled
+                  ? colors.onSurface
+                  : colors.onSurfaceFaint.withValues(alpha: 0.4),
             ),
           ),
-        ],
+        ),
+      );
+    }
+
+    return SettingsRow(
+      title: 'Parallel downloads',
+      icon: Symbols.downloading_rounded,
+      trailing: Container(
+        height: 40,
+        decoration: BoxDecoration(
+          color: pillColor,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            stepButton(
+              icon: Symbols.remove_rounded,
+              enabled: count > 1,
+              tooltip: 'Decrease concurrent downloads',
+              onTap: () => context
+                  .read<PlatformSettingsProvider>()
+                  .setMaxConcurrentDownloads(count - 1),
+            ),
+            SizedBox(
+              width: 24,
+              child: Text(
+                '$count',
+                textAlign: TextAlign.center,
+                style: AeroText.bodySm.copyWith(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: colors.onSurface,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+            stepButton(
+              icon: Symbols.add_rounded,
+              enabled: count < 6,
+              tooltip: 'Increase concurrent downloads',
+              onTap: () => context
+                  .read<PlatformSettingsProvider>()
+                  .setMaxConcurrentDownloads(count + 1),
+            ),
+          ],
+        ),
       ),
     );
   }

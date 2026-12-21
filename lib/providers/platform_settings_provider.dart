@@ -10,6 +10,7 @@ import '../services/ffmpeg/ffmpeg_tool_service.dart';
 import '../services/cookie/cookie_service.dart';
 import '../services/core/logging_service.dart';
 import '../core/utils/platform_utils.dart';
+import '../core/motion/motion_style.dart';
 import '../services/core/android_storage_service.dart';
 import '../services/core/settings_service.dart';
 import '../services/notification/notification_service.dart';
@@ -556,26 +557,23 @@ class PlatformSettingsProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> setThemeMode(ThemeMode mode) {
-    if (settings.themeMode == mode) return Future.value();
-    final prev = settings.themeMode;
+  Future<void> setThemeMode(ThemeMode mode, {bool? amoledDark}) {
+    final previous = settings;
+    final amoled = amoledDark ?? previous.amoledDark;
+    if (previous.themeMode == mode && previous.amoledDark == amoled) {
+      return Future.value();
+    }
     return _runOrderedPersist(
       fieldKey: 'themeMode',
-      optimistic: settings.copyWith(themeMode: mode),
-      persist: () => _settingsService.setThemeMode(mode, updateInMemory: false),
-      rollbackField: (c) => c.copyWith(themeMode: prev),
-    );
-  }
-
-  Future<void> setAmoledDark(bool value) {
-    if (settings.amoledDark == value) return Future.value();
-    final prev = settings.amoledDark;
-    return _runOrderedPersist(
-      fieldKey: 'amoledDark',
-      optimistic: settings.copyWith(amoledDark: value),
-      persist: () =>
-          _settingsService.setAmoledDark(value, updateInMemory: false),
-      rollbackField: (c) => c.copyWith(amoledDark: prev),
+      optimistic: previous.copyWith(themeMode: mode, amoledDark: amoled),
+      persist: () async {
+        await _settingsService.setThemeMode(mode, updateInMemory: false);
+        await _settingsService.setAmoledDark(amoled, updateInMemory: false);
+      },
+      rollbackField: (c) => c.copyWith(
+        themeMode: previous.themeMode,
+        amoledDark: previous.amoledDark,
+      ),
     );
   }
 
@@ -838,6 +836,8 @@ class PlatformSettingsProvider extends ChangeNotifier {
       ? Color(settings.accentColorValue!)
       : null;
   bool get enableAnimations => settings.enableAnimations;
+  AeroMotionStyle get motionStyle => settings.motionStyle;
+  bool get enableHaptics => settings.enableHaptics;
 
   bool get enableNotifications => settings.enableNotifications;
   bool get autoCheckUpdates => settings.autoCheckUpdates;
@@ -916,6 +916,29 @@ class PlatformSettingsProvider extends ChangeNotifier {
       persist: () =>
           _settingsService.setEnableAnimations(value, updateInMemory: false),
       rollbackField: (c) => c.copyWith(enableAnimations: prev),
+    );
+  }
+
+  Future<void> setMotionStyle(AeroMotionStyle value) {
+    if (settings.motionStyle == value) return Future.value();
+    final prev = settings.motionStyle;
+    return _runOrderedPersist(
+      fieldKey: 'motionStyle',
+      optimistic: settings.copyWith(motionStyle: value),
+      persist: () => _settingsService.setMotionStyle(value, updateInMemory: false),
+      rollbackField: (c) => c.copyWith(motionStyle: prev),
+    );
+  }
+
+  Future<void> setEnableHaptics(bool value) {
+    if (settings.enableHaptics == value) return Future.value();
+    final prev = settings.enableHaptics;
+    return _runOrderedPersist(
+      fieldKey: 'enableHaptics',
+      optimistic: settings.copyWith(enableHaptics: value),
+      persist: () =>
+          _settingsService.setEnableHaptics(value, updateInMemory: false),
+      rollbackField: (c) => c.copyWith(enableHaptics: prev),
     );
   }
 

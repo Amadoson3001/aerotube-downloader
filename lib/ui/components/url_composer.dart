@@ -2,6 +2,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -253,6 +254,7 @@ class _UrlComposerState extends State<UrlComposer> {
       );
       _effectiveFocusNode.requestFocus();
       widget.onChanged?.call(text);
+      AeroHaptics.tap(context);
     } catch (_) {
       if (mounted) {
         AeroSnack.error(context, message: 'Could not read clipboard');
@@ -261,6 +263,7 @@ class _UrlComposerState extends State<UrlComposer> {
   }
 
   void _handleClear() {
+    AeroHaptics.selection(context);
     _effectiveController.clear();
     widget.onChanged?.call('');
     _effectiveFocusNode.requestFocus();
@@ -273,6 +276,7 @@ class _UrlComposerState extends State<UrlComposer> {
       _effectiveFocusNode.requestFocus();
       return;
     }
+    AeroHaptics.action(context);
     widget.onFetch();
   }
 
@@ -448,29 +452,39 @@ class _UrlComposerState extends State<UrlComposer> {
                       // Inline Paste action button
                       if (pasteFirst &&
                           (constraints.maxWidth < 225 || scaler.scale(14) > 21))
-                        IconButton.filled(
-                          tooltip: 'Paste',
-                          onPressed: widget.enabled ? _handlePaste : null,
-                          icon: const Icon(
-                            Symbols.content_paste_rounded,
-                            size: 20,
+                        SpringPressScale(
+                          enabled: widget.enabled,
+                          pressedScale: 0.9,
+                          child: IconButton.filled(
+                            tooltip: 'Paste',
+                            onPressed: widget.enabled ? _handlePaste : null,
+                            icon: const Icon(
+                              Symbols.content_paste_rounded,
+                              size: 20,
+                            ),
                           ),
                         )
                       else if (pasteFirst)
-                        FilledButton.icon(
-                          onPressed: widget.enabled ? _handlePaste : null,
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
-                            minimumSize: const Size(48, 48),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
+                        SpringPressScale(
+                          enabled: widget.enabled,
+                          pressedScale: 0.94,
+                          child: FilledButton.icon(
+                            onPressed: widget.enabled ? _handlePaste : null,
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                              ),
+                              minimumSize: const Size(48, 48),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
                             ),
+                            icon: const Icon(
+                              Symbols.content_paste_rounded,
+                              size: 18,
+                            ),
+                            label: const Text('Paste'),
                           ),
-                          icon: const Icon(
-                            Symbols.content_paste_rounded,
-                            size: 18,
-                          ),
-                          label: const Text('Paste'),
                         )
                       else if (widget.showPasteButton &&
                           isDesktop &&
@@ -551,27 +565,33 @@ class _UrlComposerState extends State<UrlComposer> {
         widget.statusMessage!.trim().isNotEmpty) {
       columnChildren.add(const SizedBox(height: AeroSpace.sm));
       columnChildren.add(
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AeroSpace.sm),
-          child: Row(
-            children: [
-              Icon(
-                _getStatusIcon(widget.statusMessage!),
-                size: 14,
-                color: colors.primary,
-              ),
-              const SizedBox(width: AeroSpace.xs + 2),
-              Expanded(
-                child: Text(
-                  widget.statusMessage!,
-                  style: AeroText.caption.copyWith(
-                    color: colors.onSurfaceMuted,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+        AeroMotionSwitcher(
+          duration: AppMotion.short,
+          slideOffset: const Offset(0, 0.18),
+          alignment: AlignmentDirectional.topStart,
+          child: Padding(
+            key: ValueKey('composer-status-${widget.statusMessage}'),
+            padding: const EdgeInsets.symmetric(horizontal: AeroSpace.sm),
+            child: Row(
+              children: [
+                Icon(
+                  _getStatusIcon(widget.statusMessage!),
+                  size: 14,
+                  color: colors.primary,
                 ),
-              ),
-            ],
+                const SizedBox(width: AeroSpace.xs + 2),
+                Expanded(
+                  child: Text(
+                    widget.statusMessage!,
+                    style: AeroText.caption.copyWith(
+                      color: colors.onSurfaceMuted,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -583,20 +603,25 @@ class _UrlComposerState extends State<UrlComposer> {
 
       columnChildren.add(const SizedBox(height: AeroSpace.sm));
       columnChildren.add(
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AeroSpace.sm),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(Symbols.error_rounded, size: 15, color: colors.danger),
-              const SizedBox(width: AeroSpace.xs + 2),
-              Expanded(
-                child: Text(
-                  displayMessage,
-                  style: AeroText.caption.copyWith(color: colors.danger),
+        MotionReveal(
+          key: ValueKey('composer-error-$displayMessage'),
+          offsetY: 6,
+          duration: AppMotion.medium,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: AeroSpace.sm),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Symbols.error_rounded, size: 15, color: colors.danger),
+                const SizedBox(width: AeroSpace.xs + 2),
+                Expanded(
+                  child: Text(
+                    displayMessage,
+                    style: AeroText.caption.copyWith(color: colors.danger),
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       );
@@ -632,22 +657,28 @@ class _UrlComposerState extends State<UrlComposer> {
       if (widget.onCancel != null) {
         return Tooltip(
           message: 'Cancel',
-          child: Material(
-            type: MaterialType.transparency,
-            child: InkWell(
-              onTap: widget.onCancel,
-              borderRadius: BorderRadius.circular(buttonSize / 2),
-              child: Ink(
-                width: buttonSize,
-                height: buttonSize,
-                decoration: BoxDecoration(
-                  color: colors.surface3,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Symbols.close_rounded,
-                  size: 18,
-                  color: colors.onSurfaceMuted,
+          child: SpringPressScale(
+            pressedScale: 0.9,
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                onTap: () {
+                  AeroHaptics.selection(context);
+                  widget.onCancel?.call();
+                },
+                borderRadius: BorderRadius.circular(buttonSize / 2),
+                child: Ink(
+                  width: buttonSize,
+                  height: buttonSize,
+                  decoration: BoxDecoration(
+                    color: colors.surface3,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Symbols.close_rounded,
+                    size: 18,
+                    color: colors.onSurfaceMuted,
+                  ),
                 ),
               ),
             ),
@@ -689,20 +720,24 @@ class _UrlComposerState extends State<UrlComposer> {
     if (showLabel) {
       return Tooltip(
         message: buttonTooltip,
-        child: FilledButton.icon(
-          onPressed:
-              widget.enabled && _effectiveController.text.trim().isNotEmpty
-              ? _submitFetch
-              : null,
-          icon: const Icon(Symbols.arrow_forward_rounded, size: 16),
-          label: const Text('Get options'),
-          style: FilledButton.styleFrom(
-            minimumSize: Size(0, buttonSize),
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            shape: RoundedRectangleBorder(
-              borderRadius: AeroRadius.mdBorderRadius,
+        child: SpringPressScale(
+          enabled: widget.enabled,
+          pressedScale: 0.95,
+          child: FilledButton.icon(
+            onPressed:
+                widget.enabled && _effectiveController.text.trim().isNotEmpty
+                ? _submitFetch
+                : null,
+            icon: const Icon(Symbols.arrow_forward_rounded, size: 16),
+            label: const Text('Get options'),
+            style: FilledButton.styleFrom(
+              minimumSize: Size(0, buttonSize),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              shape: RoundedRectangleBorder(
+                borderRadius: AeroRadius.mdBorderRadius,
+              ),
+              textStyle: AeroText.label,
             ),
-            textStyle: AeroText.label,
           ),
         ),
       );
@@ -713,24 +748,28 @@ class _UrlComposerState extends State<UrlComposer> {
 
     return Tooltip(
       message: buttonTooltip,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: widget.enabled ? _submitFetch : null,
-          borderRadius: BorderRadius.circular(buttonSize / 2),
-          child: AnimatedContainer(
-            duration: appMotionDuration(
-              context,
-              const Duration(milliseconds: 150),
-            ),
-            curve: AppMotion.decelerate,
-            width: buttonSize,
-            height: buttonSize,
-            decoration: BoxDecoration(color: bgColor, shape: BoxShape.circle),
-            child: Icon(
-              Symbols.arrow_forward_rounded,
-              size: 18,
-              color: iconColor,
+      child: SpringPressScale(
+        enabled: widget.enabled,
+        pressedScale: 0.9,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: widget.enabled ? _submitFetch : null,
+            borderRadius: BorderRadius.circular(buttonSize / 2),
+            child: AnimatedContainer(
+              duration: appMotionDuration(
+                context,
+                const Duration(milliseconds: 150),
+              ),
+              curve: AppMotion.decelerate,
+              width: buttonSize,
+              height: buttonSize,
+              decoration: BoxDecoration(color: bgColor, shape: BoxShape.circle),
+              child: Icon(
+                Symbols.arrow_forward_rounded,
+                size: 18,
+                color: iconColor,
+              ),
             ),
           ),
         ),
@@ -755,16 +794,26 @@ class _InlineIconButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final enabled = onTap != null;
     return Tooltip(
       message: tooltip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
-        child: Padding(
-          padding: EdgeInsets.all(
-            AeroDensity.resolve(context, null).isCompact ? 7 : 15,
+      child: SpringPressScale(
+        enabled: enabled,
+        pressedScale: 0.88,
+        child: InkWell(
+          onTap: enabled
+              ? () {
+                  AeroHaptics.selection(context);
+                  onTap!();
+                }
+              : null,
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: EdgeInsets.all(
+              AeroDensity.resolve(context, null).isCompact ? 7 : 15,
+            ),
+            child: Icon(icon, size: 18, color: color),
           ),
-          child: Icon(icon, size: 18, color: color),
         ),
       ),
     );

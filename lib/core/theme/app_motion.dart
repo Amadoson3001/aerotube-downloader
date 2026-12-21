@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
 
-import '../../providers/platform_settings_provider.dart';
+import '../motion/motion_policy.dart';
 
 /// Motion tokens following the Material 3 Expressive motion hierarchy:
 /// transitions use continuous linear motion while small
 /// feedback stays quick and subtle. Durations and curves should come from
 /// here (or [appMotionDuration]) so the hierarchy stays consistent app-wide.
+/// Profile-aware scaling (Subtle / Bouncy / Extra bouncy / Reduced motion /
+/// Disabled) is applied by [appMotionDuration].
 abstract final class AppMotion {
   /// Quick feedback: press-down, small state flips.
   static const Duration fast = Duration(milliseconds: 90);
@@ -34,53 +35,25 @@ abstract final class AppMotion {
 }
 
 /// Resolves the effective duration for an animation, honoring the user's
-/// `enableAnimations` setting and the OS reduce-motion accessibility flag.
-/// Returns [Duration.zero] — which makes implicit animations jump instantly —
-/// when either is off. Call from `build` so the provider dependency is
-/// registered there. Contexts without the settings provider (tests, isolated
-/// previews) default to animations enabled.
+/// motion profile, `enableAnimations` setting, and the OS reduce-motion
+/// accessibility flag. Returns [Duration.zero] — which makes implicit
+/// animations jump instantly — when motion is off. Call from `build` so the
+/// provider dependency is registered there. Contexts without the settings
+/// provider (tests, isolated previews) default to animations enabled.
 Duration appMotionDuration(BuildContext context, Duration base) {
-  bool enabled = true;
-  try {
-    enabled = context.select<PlatformSettingsProvider, bool>(
-      (p) => p.enableAnimations,
-    );
-  } catch (_) {
-    try {
-      enabled = Provider.of<PlatformSettingsProvider>(
-        context,
-        listen: false,
-      ).enableAnimations;
-    } catch (_) {
-      enabled = true;
-    }
-  }
-  if (!enabled) return Duration.zero;
-  final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-  return reduceMotion ? Duration.zero : base;
+  return resolveAeroMotionPolicy(context, listen: true).scale(base);
 }
 
 /// Non-listening variant of [appMotionDuration] safe for lifecycle callbacks
 /// such as `didUpdateWidget` or `initState`.
 Duration readAppMotionDuration(BuildContext context, Duration base) {
-  bool enabled = true;
-  try {
-    enabled = Provider.of<PlatformSettingsProvider>(
-      context,
-      listen: false,
-    ).enableAnimations;
-  } catch (_) {
-    enabled = true;
-  }
-  if (!enabled) return Duration.zero;
-  final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
-  return reduceMotion ? Duration.zero : base;
+  return resolveAeroMotionPolicy(context, listen: false).scale(base);
 }
 
 /// Returns true when animations are enabled in both app settings and OS
 /// accessibility preferences.
 bool appMotionEnabled(BuildContext context) {
-  return appMotionDuration(context, AppMotion.fast) > Duration.zero;
+  return resolveAeroMotionPolicy(context, listen: true).enabled;
 }
 
 /// Keeps incoming and outgoing pages in one full-size slot.

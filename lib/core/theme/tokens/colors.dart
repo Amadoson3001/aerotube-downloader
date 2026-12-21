@@ -84,9 +84,9 @@ class AeroColors extends ThemeExtension<AeroColors> {
   /// near-black neutrals instead of the grey-blue used by [dark].
   static const amoled = AeroColors(
     bg: Color(0xFF000000),
-    surface1: Color(0xFF0A0A0D),
-    surface2: Color(0xFF141417),
-    surface3: Color(0xFF1E1E23),
+    surface1: Color(0xFF101014),
+    surface2: Color(0xFF18181E),
+    surface3: Color(0xFF23232B),
     outline: Color(0x1AFFFFFF), // 10%
     outlineStrong: Color(0x33FFFFFF), // 20%
     onSurface: Color(0xFFF5F5F5),

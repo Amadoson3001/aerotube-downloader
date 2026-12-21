@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart' show CupertinoTheme;
 import 'package:flutter/material.dart';
 
 import '../../core/theme/app_motion.dart';
@@ -35,6 +36,8 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
   // top-level screens (and their providers/I/O) on frame 1; once visited, keep
   // mounted so scroll position and local state are preserved across switches.
   late final Set<int> _visitedIndices;
+  // Keep inactive tabs on their last palette until they become visible.
+  final _tabThemes = <int, ThemeData>{};
 
   @override
   void initState() {
@@ -115,6 +118,7 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
       return const SizedBox.shrink();
     }
 
+    if (onstage) _tabThemes[index] = Theme.of(context);
     final Animation<double> opacity;
     // Only fade the upper layer. Fading both exposes the scaffold and
     // makes the crossfade look different depending on travel direction.
@@ -142,7 +146,16 @@ class _AeroTabTransitionStackState extends State<AeroTabTransitionStack>
                 opacity: opacity,
                 child: ColoredBox(
                   color: background,
-                  child: widget.children[index],
+                  // Theme.of also subscribes to the Cupertino palette.
+                  child: CupertinoTheme(
+                    data: MaterialBasedCupertinoThemeData(
+                      materialTheme: _tabThemes[index]!,
+                    ),
+                    child: Theme(
+                      data: _tabThemes[index]!,
+                      child: widget.children[index],
+                    ),
+                  ),
                 ),
               ),
             ),

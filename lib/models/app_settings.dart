@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../core/motion/motion_style.dart';
+
 // part 'app_settings.g.dart'; // We will need to generate this or remove Hive for now
 
 class AppSettings {
@@ -25,6 +27,8 @@ class AppSettings {
   final bool amoledDark;
   final int? accentColorValue; // Stored as int for easy persistence
   final bool enableAnimations;
+  final AeroMotionStyle motionStyle;
+  final bool enableHaptics;
 
   // Authentication
   final bool enableCookies;
@@ -62,6 +66,8 @@ class AppSettings {
     this.amoledDark = false,
     this.accentColorValue,
     this.enableAnimations = true,
+    this.motionStyle = AeroMotionStyle.bouncy,
+    this.enableHaptics = true,
 
     this.enableCookies = false,
     this.cookiePath,
@@ -97,6 +103,8 @@ class AppSettings {
     bool? amoledDark,
     Object? accentColorValue = _unset,
     bool? enableAnimations,
+    AeroMotionStyle? motionStyle,
+    bool? enableHaptics,
     bool? enableCookies,
     Object? cookiePath = _unset,
     Object? cookieBrowser = _unset,
@@ -129,6 +137,8 @@ class AppSettings {
           ? this.accentColorValue
           : accentColorValue as int?,
       enableAnimations: enableAnimations ?? this.enableAnimations,
+      motionStyle: motionStyle ?? this.motionStyle,
+      enableHaptics: enableHaptics ?? this.enableHaptics,
       enableCookies: enableCookies ?? this.enableCookies,
       cookiePath: identical(cookiePath, _unset) ? this.cookiePath : cookiePath as String?,
       cookieBrowser: identical(cookieBrowser, _unset)

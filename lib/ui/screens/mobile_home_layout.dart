@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -77,6 +78,7 @@ class MobileShell extends StatelessWidget {
     final isTabletOrWide = screenWidth >= 600;
     void selectTab(int index) {
       if (index == currentIndex) return;
+      AeroHaptics.selection(context);
       FocusManager.instance.primaryFocus?.unfocus();
       navigationProvider.setIndex(index);
     }
@@ -164,6 +166,11 @@ class _AeroBottomNavBar extends StatelessWidget {
           final item = _destinations[index];
           final isSelected = currentIndex == index;
           final badge = item.hasBadge ? activeCount : 0;
+          final pillColor = Color.lerp(
+            Colors.transparent,
+            colors.primarySoft,
+            isSelected ? 1.0 : 0.0,
+          );
 
           return Expanded(
             child: Semantics(
@@ -172,66 +179,76 @@ class _AeroBottomNavBar extends StatelessWidget {
               label: badge > 0
                   ? '${item.label}, $badge active downloads'
                   : item.label,
-              child: InkWell(
-                onTap: () => onTap(index),
-                splashColor: colors.primarySoft,
-                highlightColor: Colors.transparent,
-                child: Center(
-                  heightFactor: 1,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      // Icon inside a pill indicator when selected
-                      AnimatedContainer(
-                        duration: appMotionDuration(context, AppMotion.short),
-                        curve: AppMotion.emphasized,
-                        width: isSelected ? 56 : 40,
-                        height: 32,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? colors.primarySoft
-                              : Colors.transparent,
-                          borderRadius: AeroRadius.fullBorderRadius,
-                        ),
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          alignment: Alignment.center,
-                          children: [
-                            Icon(
-                              isSelected ? item.iconFilled : item.iconOutlined,
-                              fill: isSelected ? 1 : 0,
-                              size: 22,
-                              color: isSelected
-                                  ? colors.primary
-                                  : colors.onSurfaceMuted,
-                            ),
-                            if (badge > 0)
-                              Positioned(
-                                top: -6,
-                                right: -8,
-                                child: _ActiveCountBadge(count: badge),
+              child: SpringPressScale(
+                pressedScale: 0.93,
+                child: InkWell(
+                  onTap: () => onTap(index),
+                  splashColor: colors.primarySoft,
+                  highlightColor: Colors.transparent,
+                  child: Center(
+                    heightFactor: 1,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        // Icon inside a pill indicator when selected. The pill
+                        // width glides with a velocity-preserving spring and may
+                        // briefly overshoot on release without clipping labels.
+                        AeroSpringBuilder(
+                          value: isSelected ? 1.0 : 0.0,
+                          builder: (context, progress, _) {
+                            final width =
+                                (40.0 + 16.0 * progress).clamp(36.0, 62.0);
+                            return Container(
+                              width: width,
+                              height: 32,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: pillColor,
+                                borderRadius: AeroRadius.fullBorderRadius,
                               ),
-                          ],
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                alignment: Alignment.center,
+                                children: [
+                                  Icon(
+                                    isSelected
+                                        ? item.iconFilled
+                                        : item.iconOutlined,
+                                    fill: isSelected ? 1 : 0,
+                                    size: 22,
+                                    color: isSelected
+                                        ? colors.primary
+                                        : colors.onSurfaceMuted,
+                                  ),
+                                  if (badge > 0)
+                                    Positioned(
+                                      top: -6,
+                                      right: -8,
+                                      child: _ActiveCountBadge(count: badge),
+                                    ),
+                                ],
+                              ),
+                            );
+                          },
                         ),
-                      ),
-                      const SizedBox(height: 2),
-                      // Label always visible at 11 sp (AeroText.caption)
-                      Text(
-                        item.label,
-                        textAlign: TextAlign.center,
-                        style: AeroText.caption.copyWith(
-                          fontSize: 11,
-                          fontWeight: isSelected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                          color: isSelected
-                              ? colors.primary
-                              : colors.onSurfaceMuted,
+                        const SizedBox(height: 2),
+                        // Label always visible at 11 sp (AeroText.caption)
+                        Text(
+                          item.label,
+                          textAlign: TextAlign.center,
+                          style: AeroText.caption.copyWith(
+                            fontSize: 11,
+                            fontWeight: isSelected
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: isSelected
+                                ? colors.primary
+                                : colors.onSurfaceMuted,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -321,69 +338,72 @@ class _MobileNavigationRail extends StatelessWidget {
                   final isSelected = currentIndex == index;
                   final badge = item.hasBadge ? activeCount : 0;
 
-                  return Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      borderRadius: AeroRadius.mdBorderRadius,
-                      onTap: () => onDestinationSelected(index),
-                      child: AnimatedContainer(
-                        duration: appMotionDuration(context, AppMotion.short),
-                        curve: AppMotion.emphasized,
-                        constraints: const BoxConstraints(minHeight: 48),
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? colors.primarySoft
-                              : Colors.transparent,
-                          borderRadius: AeroRadius.mdBorderRadius,
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 6,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: isExpanded
-                              ? MainAxisAlignment.start
-                              : MainAxisAlignment.center,
-                          children: [
-                            Stack(
-                              clipBehavior: Clip.none,
-                              alignment: Alignment.center,
-                              children: [
-                                Icon(
-                                  isSelected
-                                      ? item.iconFilled
-                                      : item.iconOutlined,
-                                  fill: isSelected ? 1 : 0,
-                                  color: isSelected
-                                      ? colors.primary
-                                      : colors.onSurfaceMuted,
-                                  size: 22,
-                                ),
-                                if (badge > 0)
-                                  Positioned(
-                                    top: -4,
-                                    right: -8,
-                                    child: _ActiveCountBadge(count: badge),
-                                  ),
-                              ],
-                            ),
-                            if (isExpanded) ...[
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Text(
-                                  item.label,
-                                  style: AeroText.bodySm.copyWith(
-                                    fontWeight: isSelected
-                                        ? FontWeight.w700
-                                        : FontWeight.w500,
+                  return SpringPressScale(
+                    pressedScale: 0.97,
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: AeroRadius.mdBorderRadius,
+                        onTap: () => onDestinationSelected(index),
+                        child: AnimatedContainer(
+                          duration: appMotionDuration(context, AppMotion.short),
+                          curve: AppMotion.emphasized,
+                          constraints: const BoxConstraints(minHeight: 48),
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? colors.primarySoft
+                                : Colors.transparent,
+                            borderRadius: AeroRadius.mdBorderRadius,
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: isExpanded
+                                ? MainAxisAlignment.start
+                                : MainAxisAlignment.center,
+                            children: [
+                              Stack(
+                                clipBehavior: Clip.none,
+                                alignment: Alignment.center,
+                                children: [
+                                  Icon(
+                                    isSelected
+                                        ? item.iconFilled
+                                        : item.iconOutlined,
+                                    fill: isSelected ? 1 : 0,
                                     color: isSelected
                                         ? colors.primary
-                                        : colors.onSurface,
+                                        : colors.onSurfaceMuted,
+                                    size: 22,
+                                  ),
+                                  if (badge > 0)
+                                    Positioned(
+                                      top: -4,
+                                      right: -8,
+                                      child: _ActiveCountBadge(count: badge),
+                                    ),
+                                ],
+                              ),
+                              if (isExpanded) ...[
+                                const SizedBox(width: 14),
+                                Expanded(
+                                  child: Text(
+                                    item.label,
+                                    style: AeroText.bodySm.copyWith(
+                                      fontWeight: isSelected
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: isSelected
+                                          ? colors.primary
+                                          : colors.onSurface,
+                                    ),
                                   ),
                                 ),
-                              ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
                       ),
                     ),

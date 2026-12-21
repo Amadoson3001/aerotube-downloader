@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -169,14 +170,20 @@ class _AeroProgressState extends State<AeroProgress>
     Color glowColor,
   ) {
     final targetValue = (widget.value ?? 0.0).clamp(0.0, 1.0);
-    final motionDuration = appMotionDuration(context, AppMotion.fast);
+    final policy = resolveAeroMotionPolicy(context);
 
+    // Smooth, velocity-preserving progress: retargeting mid-flight continues
+    // from the current value instead of restarting. Critically damped so the
+    // bar never overshoots or moves backwards; settles with no active ticker.
     return RepaintBoundary(
-      child: TweenAnimationBuilder<double>(
-        tween: Tween<double>(end: targetValue),
-        duration: motionDuration,
-        curve: AppMotion.emphasized,
-        builder: (context, animatedValue, child) {
+      child: AeroSpringBuilder(
+        value: targetValue,
+        noBounce: true,
+        snap: !policy.enabled,
+        minValue: 0.0,
+        maxValue: 1.0,
+        clampOutput: true,
+        builder: (context, animatedValue, _) {
           return CustomPaint(
             size: Size.infinite,
             painter: _DeterminateProgressPainter(

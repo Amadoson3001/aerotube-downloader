@@ -4,11 +4,11 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
+import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
 import '../../core/theme/tokens/typography.dart';
-import 'aero_skeleton.dart';
 
 /// A 16:9 video thumbnail tile with rounded corners, duration chip,
 /// skeleton shimmer placeholder, and cached network image loading.
@@ -140,9 +140,15 @@ class ThumbnailTile extends StatelessWidget {
       fit: fit,
       memCacheWidth: memCacheWidth,
       maxWidthDiskCache: 720,
-      fadeInDuration: const Duration(milliseconds: 120),
-      fadeOutDuration: const Duration(milliseconds: 80),
-      placeholder: (context, _) => _ThumbnailPlaceholder(colors: colors),
+      fadeInDuration: appMotionDuration(
+        context,
+        const Duration(milliseconds: 120),
+      ),
+      fadeOutDuration: appMotionDuration(
+        context,
+        const Duration(milliseconds: 80),
+      ),
+      placeholder: (context, _) => ColoredBox(color: colors.surface2),
       errorWidget: (context, _, __) => _buildFallback(colors),
     );
   }
@@ -180,44 +186,6 @@ class ThumbnailTile extends StatelessWidget {
             fontWeight: FontWeight.w600,
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// Lightweight thumbnail placeholder. Reuses an ancestor [AeroShimmerScope]
-/// controller when present, otherwise renders a zero-ticker tonal surface so
-/// loading 20+ thumbnails never spawns 20 simultaneous AnimationControllers.
-class _ThumbnailPlaceholder extends StatelessWidget {
-  final AeroColors colors;
-
-  const _ThumbnailPlaceholder({required this.colors});
-
-  @override
-  Widget build(BuildContext context) {
-    final shared = AeroShimmerScope.maybeOf(context);
-    if (shared == null) {
-      return ColoredBox(color: colors.surface2);
-    }
-
-    return RepaintBoundary(
-      child: AnimatedBuilder(
-        animation: shared,
-        builder: (context, _) {
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment(-2.0 + shared.value * 4.0, -0.3),
-                end: Alignment(-0.5 + shared.value * 4.0, 0.3),
-                colors: [
-                  colors.surface2,
-                  colors.surface3,
-                  colors.surface2,
-                ],
-              ),
-            ),
-          );
-        },
       ),
     );
   }

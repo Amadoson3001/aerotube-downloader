@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 import 'core/theme/app_theme.dart';
+import 'core/theme/theme_transition.dart';
 import 'core/theme/app_motion.dart';
 import 'core/theme/tokens/colors.dart';
 import 'providers/download_provider.dart';
@@ -62,7 +63,14 @@ class _AppState extends State<App> with SingleTickerProviderStateMixin {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (!PlatformUtils.isMobile && !_hasAnimatedIn) {
-        _entranceController.forward();
+        final duration = readAppMotionDuration(context, AppMotion.medium);
+        if (duration == Duration.zero) {
+          _entranceController.value = 1;
+        } else {
+          _entranceController
+            ..duration = duration
+            ..forward();
+        }
         _hasAnimatedIn = true;
       }
       if (_onboardingComplete) {
@@ -115,18 +123,19 @@ class _AppState extends State<App> with SingleTickerProviderStateMixin {
       title: 'AeroTube',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,
-      darkTheme:
-          amoledDark && themeMode != ThemeMode.light
-              ? AppTheme.amoledDarkTheme
-              : AppTheme.darkTheme,
+      darkTheme: amoledDark && themeMode != ThemeMode.light
+          ? AppTheme.amoledDarkTheme
+          : AppTheme.darkTheme,
       themeMode: themeMode,
+      themeAnimationStyle: AnimationStyle.noAnimation,
       // Flutter 3.47's Windows AccessibilityBridge (ui::AXTree) crashes with
       // 0xc0000005 on dynamic tree mutations (sidebar collapse, tool-check
       // overlays). ExcludeSemantics keeps the Windows AXTree empty and stable.
-      builder: PlatformUtils.isWindows
-          ? (context, child) =>
-                ExcludeSemantics(child: child ?? const SizedBox.shrink())
-          : null,
+      builder: (context, child) => AeroThemeTransition(
+        child: PlatformUtils.isWindows
+            ? ExcludeSemantics(child: child!)
+            : child!,
+      ),
       routes: {'/youtube_login': (context) => const YoutubeLoginScreen()},
       home: needsOnboarding
           ? OnboardingScreen(
@@ -281,9 +290,7 @@ class _DesktopAppShellState extends State<_DesktopAppShell> {
                                   ),
                                 ),
                               ),
-                              const RepaintBoundary(
-                                child: MiniDownloadTray(),
-                              ),
+                              const RepaintBoundary(child: MiniDownloadTray()),
                             ],
                           );
                         },

@@ -25,16 +25,22 @@ class AppTheme {
   static const double _radiusOverlay = AeroRadius.lg;
   static const double _radiusFab = AeroRadius.lg;
 
-  static final ThemeData darkTheme =
-      _buildTheme(AeroColors.dark, Brightness.dark);
+  static final ThemeData darkTheme = _buildTheme(
+    AeroColors.dark,
+    Brightness.dark,
+  );
 
-  static final ThemeData lightTheme =
-      _buildTheme(AeroColors.light, Brightness.light);
+  static final ThemeData lightTheme = _buildTheme(
+    AeroColors.light,
+    Brightness.light,
+  );
 
   /// AMOLED dark variant: pure-black background for OLED power saving.
   /// Same component styling as [darkTheme]; only the palette differs.
-  static final ThemeData amoledDarkTheme =
-      _buildTheme(AeroColors.amoled, Brightness.dark);
+  static final ThemeData amoledDarkTheme = _buildTheme(
+    AeroColors.amoled,
+    Brightness.dark,
+  );
 
   /// Single builder so motion and component configuration can never drift
   /// between themes; only colors/alphas differ per palette.
@@ -102,14 +108,14 @@ class AppTheme {
         backgroundColor: background,
         foregroundColor: onSurfaceColor,
         elevation: 0,
-        systemOverlayStyle: isDark
-            ? SystemUiOverlayStyle(
-                statusBarColor: Colors.transparent,
-                statusBarIconBrightness: Brightness.light,
-                systemNavigationBarColor: aero.bg,
-                systemNavigationBarIconBrightness: Brightness.light,
-              )
-            : null,
+        systemOverlayStyle: SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+          systemNavigationBarColor: aero.bg,
+          systemNavigationBarIconBrightness: isDark
+              ? Brightness.light
+              : Brightness.dark,
+        ),
       ),
       textTheme: textTheme,
       navigationRailTheme: NavigationRailThemeData(

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:provider/provider.dart';
 
+import '../../../core/motion/motion.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/tokens/colors.dart';
 import '../../../core/theme/tokens/radius.dart';
@@ -115,23 +116,14 @@ class _AppNavigationRailState extends State<AppNavigationRail>
     ).animate(_entranceSlideCurve);
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final isSidebarExpanded = context.select<PlatformSettingsProvider, bool>(
-      (p) => p.isSidebarExpanded,
-    );
-    final wideWindow =
-        MediaQuery.sizeOf(context).width >=
-        AppNavigationRail.wideWindowBreakpoint;
-    final targetExpanded = isSidebarExpanded && wideWindow;
-
-    if (!_initialized ||
-        readAppMotionDuration(context, AppNavigationRail._toggleDuration) ==
-            Duration.zero) {
+  void _syncExpansion(bool targetExpanded, Duration toggleDuration) {
+    if (!_initialized || toggleDuration == Duration.zero) {
       _initialized = true;
       _isExpanded = targetExpanded;
-      _controller.value = targetExpanded ? 1.0 : 0.0;
+      final target = targetExpanded ? 1.0 : 0.0;
+      if (_controller.isAnimating || _controller.value != target) {
+        _controller.value = target;
+      }
       return;
     }
 
@@ -139,7 +131,9 @@ class _AppNavigationRailState extends State<AppNavigationRail>
       _isExpanded = targetExpanded;
       _controller.animateTo(
         targetExpanded ? 1.0 : 0.0,
-        duration: AppNavigationRail._toggleDuration,
+        duration:
+            toggleDuration *
+            (targetExpanded ? 1 - _controller.value : _controller.value),
         curve: Curves.linear,
       );
     }
@@ -181,6 +175,10 @@ class _AppNavigationRailState extends State<AppNavigationRail>
     final wideWindow =
         MediaQuery.sizeOf(context).width >=
         AppNavigationRail.wideWindowBreakpoint;
+    _syncExpansion(
+      railSnap.isSidebarExpanded && wideWindow,
+      appMotionDuration(context, AppNavigationRail._toggleDuration),
+    );
     final isExpanded = _isExpanded;
     final nav = context.watch<NavigationProvider>();
     final activeCount = context.select<DownloadProvider, int>(
@@ -618,90 +616,100 @@ class _RailRowState extends State<_RailRow> {
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            borderRadius: AeroRadius.smBorderRadius,
-            onTap: widget.onTap,
-            child: AnimatedContainer(
-              duration: hoverDuration,
-              curve: AppMotion.emphasized,
-              height: widget.height,
-              decoration: BoxDecoration(
-                color: widget.selected
-                    ? colors.primarySoft
-                    : _hovered
-                    ? colors.surface2
-                    : Colors.transparent,
-                borderRadius: AeroRadius.smBorderRadius,
-                border: Border.all(
+        child: SpringPressScale(
+          pressedScale: 0.97,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: AeroRadius.smBorderRadius,
+              onTap: () {
+                if (!widget.selected) AeroHaptics.selection(context);
+                widget.onTap();
+              },
+              child: AnimatedContainer(
+                duration: hoverDuration,
+                curve: AppMotion.emphasized,
+                height: widget.height,
+                decoration: BoxDecoration(
                   color: widget.selected
-                      ? colors.primary.withValues(alpha: 0.28)
+                      ? colors.primarySoft
                       : _hovered
-                      ? colors.outline.withValues(alpha: 0.4)
+                      ? colors.surface2
                       : Colors.transparent,
+                  borderRadius: AeroRadius.smBorderRadius,
+                  border: Border.all(
+                    color: widget.selected
+                        ? colors.primary.withValues(alpha: 0.28)
+                        : _hovered
+                        ? colors.outline.withValues(alpha: 0.4)
+                        : Colors.transparent,
+                  ),
                 ),
-              ),
-              child: Stack(
-                alignment: Alignment.centerLeft,
-                children: [
-                  Positioned(
-                    left: 0,
-                    top: 8,
-                    bottom: 8,
-                    child: AnimatedOpacity(
-                      opacity: widget.selected ? 1.0 : 0.0,
-                      duration: hoverDuration,
-                      curve: AppMotion.emphasized,
-                      child: AnimatedScale(
-                        scale: widget.selected ? 1.0 : 0.4,
-                        duration: hoverDuration,
-                        curve: AppMotion.emphasized,
-                        child: Container(
-                          width: 3,
-                          decoration: BoxDecoration(
-                            color: colors.primary,
-                            borderRadius: const BorderRadius.horizontal(
-                              right: Radius.circular(3),
+                child: Stack(
+                  alignment: Alignment.centerLeft,
+                  children: [
+                    Positioned(
+                      left: 0,
+                      top: 8,
+                      bottom: 8,
+                      child: AeroSpringBuilder(
+                        value: widget.selected ? 1.0 : 0.0,
+                        builder: (context, progress, _) {
+                          final opacity = progress.clamp(0.0, 1.0);
+                          final scale = (0.4 + 0.6 * progress).clamp(0.0, 1.3);
+                          return Opacity(
+                            opacity: opacity,
+                            child: Transform.scale(
+                              scale: scale,
+                              alignment: Alignment.centerLeft,
+                              child: Container(
+                                width: 3,
+                                decoration: BoxDecoration(
+                                  color: colors.primary,
+                                  borderRadius: const BorderRadius.horizontal(
+                                    right: Radius.circular(3),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 10.5 - widget.expansion,
+                      ),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 28,
+                            height: 28,
+                            child: Center(child: widget.icon),
+                          ),
+                          Expanded(
+                            child: _RailDetails(
+                              isExpanded: widget.isExpanded,
+                              opacity: widget.opacity,
+                              child: widget.details,
                             ),
                           ),
-                        ),
+                        ],
                       ),
                     ),
-                  ),
-                  Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: 10.5 - widget.expansion,
-                    ),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 28,
-                          height: 28,
-                          child: Center(child: widget.icon),
+                    if (widget.badgeCount > 0)
+                      Positioned(
+                        right: 4 + 6 * widget.expansion,
+                        top: 2 + 10 * widget.expansion,
+                        child: _Shortcut(
+                          text: widget.badgeCount > 99
+                              ? '99+'
+                              : '${widget.badgeCount}',
+                          badge: true,
                         ),
-                        Expanded(
-                          child: _RailDetails(
-                            isExpanded: widget.isExpanded,
-                            opacity: widget.opacity,
-                            child: widget.details,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (widget.badgeCount > 0)
-                    Positioned(
-                      right: 4 + 6 * widget.expansion,
-                      top: 2 + 10 * widget.expansion,
-                      child: _Shortcut(
-                        text: widget.badgeCount > 99
-                            ? '99+'
-                            : '${widget.badgeCount}',
-                        badge: true,
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

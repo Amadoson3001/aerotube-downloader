@@ -2,6 +2,8 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/motion/motion.dart';
+import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
@@ -210,7 +212,9 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
 
                 // Table-style Video List
                 Expanded(
-                  child: ListView.separated(
+                  child: MotionStaggerScope(
+                    step: const Duration(milliseconds: 28),
+                    child: ListView.separated(
                     itemCount: playlist.videos.length,
                     // ignore: deprecated_member_use
                     cacheExtent: 200.0,
@@ -226,6 +230,7 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
                         index,
                       );
                     },
+                  ),
                   ),
                 ),
               ],
@@ -277,7 +282,12 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
     VideoProvider videoProvider,
     int index,
   ) {
-    return AeroCard(
+    return MotionStaggerItem(
+      key: ValueKey('playlist-motion-${video.id}'),
+      index: index,
+      offsetY: 8,
+      duration: AppMotion.medium,
+      child: AeroCard(
       selected: video.isSelected,
       borderRadius: AeroRadius.mdBorderRadius,
       backgroundColor: video.isSelected ? aero.primarySoft : aero.surface1,
@@ -361,6 +371,7 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

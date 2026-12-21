@@ -2,6 +2,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -48,6 +49,12 @@ class AeroChip extends StatefulWidget {
 class _AeroChipState extends State<AeroChip> {
   bool _isHovered = false;
   bool _isFocused = false;
+  bool _isPressed = false;
+
+  void _setPressed(bool value) {
+    if (_isPressed == value) return;
+    setState(() => _isPressed = value);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -167,6 +174,11 @@ class _AeroChipState extends State<AeroChip> {
     );
 
     if (widget.onTap != null && widget.enabled) {
+      chip = SpringScale(
+        pressed: _isPressed,
+        pressedScale: 0.95,
+        child: chip,
+      );
       chip = FocusableActionDetector(
         enabled: widget.enabled,
         onShowFocusHighlight: (v) => setState(() => _isFocused = v),
@@ -174,6 +186,7 @@ class _AeroChipState extends State<AeroChip> {
         actions: <Type, Action<Intent>>{
           ActivateIntent: CallbackAction<ActivateIntent>(
             onInvoke: (_) {
+              AeroHaptics.selection(context);
               widget.onTap?.call();
               return null;
             },
@@ -182,7 +195,16 @@ class _AeroChipState extends State<AeroChip> {
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onTap: widget.onTap,
+            onTapDown: (_) {
+              _setPressed(true);
+              AeroHaptics.selection(context);
+            },
+            onTapUp: (_) => _setPressed(false),
+            onTapCancel: () => _setPressed(false),
+            onTap: () {
+              _setPressed(false);
+              widget.onTap?.call();
+            },
             behavior: HitTestBehavior.opaque,
             child: chip,
           ),
@@ -241,6 +263,12 @@ class FormatChip extends StatefulWidget {
 
 class _FormatChipState extends State<FormatChip> {
   bool _isHovered = false;
+  bool _isPressed = false;
+
+  void _setPressed(bool value) {
+    if (_isPressed == value) return;
+    setState(() => _isPressed = value);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -378,6 +406,11 @@ class _FormatChipState extends State<FormatChip> {
     );
 
     if (widget.onTap != null && widget.enabled) {
+      chip = SpringScale(
+        pressed: _isPressed,
+        pressedScale: 0.95,
+        child: chip,
+      );
       chip = FocusableActionDetector(
         enabled: widget.enabled,
         mouseCursor: SystemMouseCursors.click,
@@ -389,13 +422,23 @@ class _FormatChipState extends State<FormatChip> {
         actions: <Type, Action<Intent>>{
           ActivateIntent: CallbackAction<ActivateIntent>(
             onInvoke: (_) {
+              AeroHaptics.selection(context);
               widget.onTap?.call();
               return null;
             },
           ),
         },
         child: GestureDetector(
-          onTap: widget.onTap,
+          onTapDown: (_) {
+            _setPressed(true);
+            AeroHaptics.selection(context);
+          },
+          onTapUp: (_) => _setPressed(false),
+          onTapCancel: () => _setPressed(false),
+          onTap: () {
+            _setPressed(false);
+            widget.onTap?.call();
+          },
           behavior: HitTestBehavior.opaque,
           child: chip,
         ),

@@ -1,6 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/material.dart';
 import '../../core/constants/app_constants.dart';
+import '../../core/motion/motion_style.dart';
 import '../../models/app_settings.dart';
 
 class SettingsService {
@@ -20,6 +21,8 @@ class SettingsService {
   static const String keyAmoledDark = AppConstants.prefAmoledDark;
   static const String keyAccentColor = AppConstants.prefAccentColor;
   static const String keyEnableAnimations = AppConstants.prefEnableAnimations;
+  static const String keyMotionStyle = AppConstants.prefMotionStyle;
+  static const String keyEnableHaptics = AppConstants.prefEnableHaptics;
   static const String keyEnableCookies = AppConstants.prefEnableCookies;
   static const String keyCookiePath = AppConstants.prefCookiePath;
   static const String keyCookieBrowser = AppConstants.prefCookieBrowser;
@@ -68,6 +71,8 @@ class SettingsService {
   bool get amoledDark => _settings.amoledDark;
   int? get accentColorValue => _settings.accentColorValue;
   bool get enableAnimations => _settings.enableAnimations;
+  AeroMotionStyle get motionStyle => _settings.motionStyle;
+  bool get enableHaptics => _settings.enableHaptics;
   bool get enableCookies => _settings.enableCookies;
   String? get cookiePath => _settings.cookiePath;
   String? get cookieBrowser => _settings.cookieBrowser;
@@ -111,6 +116,8 @@ class SettingsService {
       amoledDark: _readBool(keyAmoledDark) ?? false,
       accentColorValue: _readInt(keyAccentColor),
       enableAnimations: _readBool(keyEnableAnimations) ?? true,
+      motionStyle: AeroMotionStyle.fromStorage(_readString(keyMotionStyle)),
+      enableHaptics: _readBool(keyEnableHaptics) ?? true,
 
       enableCookies: _readBool(keyEnableCookies) ?? false,
       cookiePath: _readString(keyCookiePath),
@@ -207,6 +214,8 @@ class SettingsService {
       _writeBoolIfChanged(keyAmoledDark, _settings.amoledDark),
       _writeNullableIntIfChanged(keyAccentColor, _settings.accentColorValue),
       _writeBoolIfChanged(keyEnableAnimations, _settings.enableAnimations),
+      _writeStringIfChanged(keyMotionStyle, _settings.motionStyle.storageKey),
+      _writeBoolIfChanged(keyEnableHaptics, _settings.enableHaptics),
       _writeBoolIfChanged(keyEnableCookies, _settings.enableCookies),
       _writeNullableStringIfChanged(keyCookiePath, _settings.cookiePath),
       _writeNullableStringIfChanged(keyCookieBrowser, _settings.cookieBrowser),
@@ -355,6 +364,26 @@ class SettingsService {
       _settings = _settings.copyWith(enableAnimations: value);
     }
     await _writeBoolIfChanged(keyEnableAnimations, value);
+  }
+
+  Future<void> setMotionStyle(
+    AeroMotionStyle value, {
+    bool updateInMemory = true,
+  }) async {
+    if (updateInMemory) {
+      _settings = _settings.copyWith(motionStyle: value);
+    }
+    await _writeStringIfChanged(keyMotionStyle, value.storageKey);
+  }
+
+  Future<void> setEnableHaptics(
+    bool value, {
+    bool updateInMemory = true,
+  }) async {
+    if (updateInMemory) {
+      _settings = _settings.copyWith(enableHaptics: value);
+    }
+    await _writeBoolIfChanged(keyEnableHaptics, value);
   }
 
   Future<void> setEnableCookies(

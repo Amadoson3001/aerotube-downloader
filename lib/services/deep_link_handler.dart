@@ -42,8 +42,9 @@ class DeepLinkHandler {
     _deepLinkService
         .getInitialLink()
         .then((initialLink) {
-          if (initialLink != null && context.mounted)
+          if (initialLink != null && context.mounted) {
             handleLink(context, initialLink);
+          }
         })
         .catchError((e) {
           loggingService.warning(

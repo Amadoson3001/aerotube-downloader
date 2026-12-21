@@ -8,7 +8,6 @@ import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
 import '../../core/theme/tokens/typography.dart';
 import '../../core/utils/error_helper.dart';
-import '../../core/utils/responsive_layout.dart';
 import '../../models/download_item.dart';
 import '../../models/download_mode.dart';
 import '../../models/video_info.dart';
@@ -155,8 +154,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         );
 
-    final screenType = ResponsiveLayout.getScreenType(context);
-    if (screenType == ScreenType.mobile) {
+    if (MediaQuery.sizeOf(context).width < 600) {
       return const MobileHomeLayout();
     }
 

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -163,6 +164,7 @@ class _AeroButtonState extends State<AeroButton> {
   void _handleTapDown(TapDownDetails _) {
     if (_isEnabled) {
       setState(() => _isPressed = true);
+      AeroHaptics.tap(context);
     }
   }
 
@@ -293,6 +295,7 @@ class _AeroButtonState extends State<AeroButton> {
     );
 
     Widget content;
+    final motionEnabled = appMotionEnabled(context);
     if (widget.isLoading) {
       final double spinnerSize = isCompact ? 16 : 18;
       content = Center(
@@ -300,10 +303,16 @@ class _AeroButtonState extends State<AeroButton> {
           child: SizedBox(
             width: spinnerSize,
             height: spinnerSize,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              valueColor: AlwaysStoppedAnimation<Color>(fgColor),
-            ),
+            child: motionEnabled
+                ? CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation<Color>(fgColor),
+                  )
+                : Icon(
+                    Icons.hourglass_top_rounded,
+                    size: spinnerSize,
+                    color: fgColor,
+                  ),
           ),
         ),
       );
@@ -386,12 +395,11 @@ class _AeroButtonState extends State<AeroButton> {
       child: content,
     );
 
-    // Responsive scale on press feedback.
-    final pressDuration = appMotionDuration(context, AppMotion.fast);
-    button = AnimatedScale(
-      scale: _isPressed ? 0.97 : 1.0,
-      duration: pressDuration,
-      curve: AppMotion.emphasized,
+    // Velocity-preserving spring scale on press/release.
+    button = SpringScale(
+      pressed: _isPressed,
+      pressedScale: 0.97,
+      enabled: _isEnabled,
       child: button,
     );
 

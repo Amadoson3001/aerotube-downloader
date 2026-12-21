@@ -2,6 +2,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/typography.dart';
@@ -40,6 +41,12 @@ _TraySnapshot? _snapshotFirst(DownloadItem? d) {
 ///
 /// Shows top active download, thin progress line, and pause/cancel button.
 /// Tap anywhere on the tray navigates to the Library tab (index 2).
+///
+/// Motion:
+/// - Springs in/out of its slot with a velocity-preserving dock animation
+///   (interruptible when a new download starts mid-collapse).
+/// - Keeps the last snapshot mounted only while collapsing, then fully
+///   unmounts so there is no idle ticker or leftover height at rest.
 class MiniDownloadTray extends StatelessWidget {
   const MiniDownloadTray({super.key});
 
@@ -55,42 +62,83 @@ class MiniDownloadTray extends StatelessWidget {
         (p) => _snapshotFirst(p.firstActiveDownload),
       );
     }
+    return _TrayDock(snapshot: topItem);
+  }
+}
 
-    final Widget trayChild;
-    if (topItem == null) {
-      trayChild = const SizedBox.shrink(key: ValueKey('tray-empty'));
-    } else {
-      trayChild = _TrayContent(
-        key: const ValueKey('tray-active'),
-        item: topItem,
+class _TrayDock extends StatefulWidget {
+  final _TraySnapshot? snapshot;
+
+  const _TrayDock({required this.snapshot});
+
+  @override
+  State<_TrayDock> createState() => _TrayDockState();
+}
+
+class _TrayDockState extends State<_TrayDock> {
+  _TraySnapshot? _lastSnapshot;
+  bool _settledHidden = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastSnapshot = widget.snapshot;
+  }
+
+  @override
+  void didUpdateWidget(covariant _TrayDock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.snapshot != null) {
+      _lastSnapshot = widget.snapshot;
+      // Re-entering while hidden remounts the spring; reset so it can animate.
+      if (_settledHidden) _settledHidden = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = widget.snapshot != null;
+    final snapshot = widget.snapshot ?? _lastSnapshot;
+    if (snapshot == null) {
+      return const SizedBox.shrink(key: ValueKey('tray-empty'));
+    }
+    if (_settledHidden && !visible) {
+      return const SizedBox.shrink(key: ValueKey('tray-empty'));
+    }
+
+    return AeroSpringBuilder(
+      key: const ValueKey('tray-dock'),
+      value: visible ? 1.0 : 0.0,
+      initialValue: 0.0,
+      minValue: 0.0,
+      maxValue: 1.0,
+      clampOutput: true,
+      onSettled: () {
+        if (!mounted) return;
+        if (!visible && !_settledHidden) {
+          setState(() => _settledHidden = true);
+        }
+      },
+      builder: (context, progress, child) {
+        final eased = Curves.easeOutCubic.transform(progress);
+        return ClipRect(
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            heightFactor: progress,
+            child: Opacity(
+              opacity: eased,
+              child: Transform.translate(
+                offset: Offset(0, (1.0 - eased) * 14.0),
+                child: child,
+              ),
+            ),
+          ),
+        );
+      },
+      child: _TrayContent(
+        item: snapshot,
         isMobile: PlatformUtils.isMobile,
-      );
-    }
-
-    final duration = appMotionDuration(context, AppMotion.medium);
-    if (duration == Duration.zero) {
-      return trayChild;
-    }
-
-    // Size and opacity share one timeline, including when the last item exits.
-    return AnimatedSwitcher(
-      duration: duration,
-      switchInCurve: AppMotion.emphasized,
-      switchOutCurve: AppMotion.emphasized,
-      layoutBuilder: (current, previous) => Stack(
-        alignment: Alignment.bottomCenter,
-        children: [
-          for (final child in previous)
-            IgnorePointer(child: ExcludeSemantics(child: child)),
-          if (current != null) current,
-        ],
       ),
-      transitionBuilder: (child, animation) => SizeTransition(
-        sizeFactor: animation,
-        alignment: Alignment.topCenter,
-        child: FadeTransition(opacity: animation, child: child),
-      ),
-      child: trayChild,
     );
   }
 }
@@ -99,13 +147,10 @@ class _TrayContent extends StatelessWidget {
   final _TraySnapshot item;
   final bool isMobile;
 
-  const _TrayContent({
-    super.key,
-    required this.item,
-    required this.isMobile,
-  });
+  const _TrayContent({required this.item, required this.isMobile});
 
   void _pause(BuildContext context) {
+    AeroHaptics.tap(context);
     if (isMobile) {
       context.read<MobileDownloadProvider>().pauseDownload(item.id);
     } else {
@@ -114,6 +159,7 @@ class _TrayContent extends StatelessWidget {
   }
 
   void _resume(BuildContext context) {
+    AeroHaptics.tap(context);
     if (isMobile) {
       context.read<MobileDownloadProvider>().resumeDownload(item.id);
     } else {
@@ -122,6 +168,7 @@ class _TrayContent extends StatelessWidget {
   }
 
   void _cancel(BuildContext context) {
+    AeroHaptics.tap(context);
     if (isMobile) {
       context.read<MobileDownloadProvider>().cancelDownload(item.id);
     } else {
@@ -161,6 +208,7 @@ class _TrayContent extends StatelessWidget {
     final isQueued =
         item.status == DownloadStatus.queued ||
         item.status == DownloadStatus.pending;
+    final iconSwapDuration = appMotionDuration(context, AppMotion.short);
 
     return Material(
       color: colors.surface1,
@@ -246,11 +294,23 @@ class _TrayContent extends StatelessWidget {
                           minHeight: 32,
                         ),
                         tooltip: isPaused ? 'Resume' : 'Pause',
-                        icon: Icon(
-                          isPaused
-                              ? Symbols.play_arrow_rounded
-                              : Symbols.pause_rounded,
-                          color: colors.onSurfaceMuted,
+                        icon: AnimatedSwitcher(
+                          duration: iconSwapDuration,
+                          transitionBuilder: (child, animation) =>
+                              ScaleTransition(
+                                scale: animation,
+                                child: FadeTransition(
+                                  opacity: animation,
+                                  child: child,
+                                ),
+                              ),
+                          child: Icon(
+                            isPaused
+                                ? Symbols.play_arrow_rounded
+                                : Symbols.pause_rounded,
+                            key: ValueKey(isPaused),
+                            color: colors.onSurfaceMuted,
+                          ),
                         ),
                         onPressed: () =>
                             isPaused ? _resume(context) : _pause(context),

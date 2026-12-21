@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -54,6 +55,12 @@ class AeroCard extends StatefulWidget {
 
 class _AeroCardState extends State<AeroCard> {
   bool _isHovered = false;
+  bool _isPressed = false;
+
+  void _setPressed(bool value) {
+    if (_isPressed == value) return;
+    setState(() => _isPressed = value);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -140,7 +147,7 @@ class _AeroCardState extends State<AeroCard> {
       const Duration(milliseconds: 90),
     );
 
-    final card = AnimatedContainer(
+    Widget card = AnimatedContainer(
       duration: duration,
       curve: AppMotion.emphasized,
       width: widget.width,
@@ -155,6 +162,15 @@ class _AeroCardState extends State<AeroCard> {
       return card;
     }
 
+    card = SpringScale(
+      pressed: _isPressed && isInteractive,
+      pressedScale: 0.985,
+      hovered: _isHovered && widget.hoverable,
+      hoverScale: 1.012,
+      enabled: true,
+      child: card,
+    );
+
     return MouseRegion(
       onEnter: widget.hoverable
           ? (_) => setState(() => _isHovered = true)
@@ -163,7 +179,14 @@ class _AeroCardState extends State<AeroCard> {
           ? (_) => setState(() => _isHovered = false)
           : null,
       cursor: isInteractive ? SystemMouseCursors.click : MouseCursor.defer,
-      child: card,
+      child: isInteractive
+          ? Listener(
+              onPointerDown: (_) => _setPressed(true),
+              onPointerUp: (_) => _setPressed(false),
+              onPointerCancel: (_) => _setPressed(false),
+              child: card,
+            )
+          : card,
     );
   }
 }

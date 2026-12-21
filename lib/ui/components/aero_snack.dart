@@ -1,6 +1,8 @@
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/motion/aero_haptics.dart';
+import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
@@ -32,6 +34,17 @@ abstract final class AeroSnack {
 
     messenger.hideCurrentSnackBar();
 
+    switch (type) {
+      case AeroSnackType.success:
+        AeroHaptics.success(context);
+      case AeroSnackType.danger:
+        AeroHaptics.error(context);
+      case AeroSnackType.warning:
+      case AeroSnackType.info:
+      case AeroSnackType.neutral:
+        break;
+    }
+
     final isDesktop =
         Theme.of(context).platform == TargetPlatform.windows ||
         Theme.of(context).platform == TargetPlatform.linux ||
@@ -57,7 +70,16 @@ abstract final class AeroSnack {
       ),
     );
 
-    return messenger.showSnackBar(snackBar);
+    final motionDuration = readAppMotionDuration(context, AppMotion.medium);
+    return messenger.showSnackBar(
+      snackBar,
+      snackBarAnimationStyle: motionDuration == Duration.zero
+          ? AnimationStyle.noAnimation
+          : AnimationStyle(
+              duration: motionDuration,
+              reverseDuration: motionDuration,
+            ),
+    );
   }
 
   /// Convenience helper for success messages.

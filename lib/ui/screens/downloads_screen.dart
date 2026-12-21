@@ -1,5 +1,6 @@
-import 'package:material_symbols_icons/symbols.dart';
 import 'dart:io';
+
+import 'package:material_symbols_icons/symbols.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/theme/app_motion.dart';
@@ -24,8 +25,8 @@ import '../components/aero_text_field.dart';
 import '../components/empty_state.dart';
 import '../components/section_header.dart';
 import '../widgets/download_item_card.dart';
+import '../widgets/motion_effects.dart';
 import '../widgets/downloads/active_downloads_tab.dart';
-import '../widgets/error_details_dialog.dart';
 
 enum HistoryFilter {
   all('All'),
@@ -66,9 +67,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         ? context.select<MobileDownloadProvider, int>(
             (p) => p.activeDownloadsCount,
           )
-        : context.select<DownloadProvider, int>(
-            (p) => p.activeCount,
-          );
+        : context.select<DownloadProvider, int>((p) => p.activeCount);
 
     final historyCount = PlatformUtils.isMobile
         ? context.select<MobileDownloadProvider, int>(
@@ -84,64 +83,68 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     return ColoredBox(
       color: aero.bg,
       child: SafeArea(
-      child: Column(
-        children: [
-          _buildHeader(context, aero),
-          const SizedBox(height: AeroSpace.md),
+        child: Column(
+          children: [
+            _buildHeader(context, aero),
+            const SizedBox(height: AeroSpace.md),
 
-          // Segmented tabs: Active | History with count badges
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: AeroSpace.lg),
-            child: PlatformUtils.isWindows
-                ? Align(
-                    alignment: Alignment.centerLeft,
-                    child: SizedBox(
-                      width: 420,
-                      child: _buildTabSegmentedControl(
-                        context,
-                        activeCount,
-                        historyCount,
+            // Segmented tabs: Active | History with count badges
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: AeroSpace.lg),
+              child: PlatformUtils.isWindows
+                  ? Align(
+                      alignment: Alignment.centerLeft,
+                      child: SizedBox(
+                        width: 420,
+                        child: _buildTabSegmentedControl(
+                          context,
+                          activeCount,
+                          historyCount,
+                        ),
                       ),
+                    )
+                  : _buildTabSegmentedControl(
+                      context,
+                      activeCount,
+                      historyCount,
                     ),
-                  )
-                : _buildTabSegmentedControl(context, activeCount, historyCount),
-          ),
-          const SizedBox(height: AeroSpace.md),
+            ),
+            const SizedBox(height: AeroSpace.md),
 
-          // Content View with directional fade + slide transition
-          Expanded(
-            child: AnimatedSwitcher(
-              duration: appMotionDuration(context, AppMotion.medium),
-              switchInCurve: AppMotion.decelerate,
-              switchOutCurve: AppMotion.accelerate,
-              layoutBuilder: aeroFillSwitcherLayout,
-              transitionBuilder: (child, animation) {
-                final isIncoming = child.key == ValueKey(_selectedIndex);
-                final sign = _selectedIndex == 0 ? -1.0 : 1.0;
-                final offsetBegin = isIncoming
-                    ? Offset(0.03 * sign, 0)
-                    : Offset(-0.03 * sign, 0);
-                return FadeTransition(
-                  opacity: animation,
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: offsetBegin,
-                      end: Offset.zero,
-                    ).animate(animation),
-                    child: child,
-                  ),
-                );
-              },
-              child: KeyedSubtree(
-                key: ValueKey(_selectedIndex),
-                child: _selectedIndex == 0
-                    ? const _ActiveDownloadsView()
-                    : const _HistoryDownloadsView(),
+            // Content View with directional fade + slide transition
+            Expanded(
+              child: AnimatedSwitcher(
+                duration: appMotionDuration(context, AppMotion.medium),
+                switchInCurve: AppMotion.decelerate,
+                switchOutCurve: AppMotion.accelerate,
+                layoutBuilder: aeroFillSwitcherLayout,
+                transitionBuilder: (child, animation) {
+                  final isIncoming = child.key == ValueKey(_selectedIndex);
+                  final sign = _selectedIndex == 0 ? -1.0 : 1.0;
+                  final offsetBegin = isIncoming
+                      ? Offset(0.03 * sign, 0)
+                      : Offset(-0.03 * sign, 0);
+                  return FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: Tween<Offset>(
+                        begin: offsetBegin,
+                        end: Offset.zero,
+                      ).animate(animation),
+                      child: child,
+                    ),
+                  );
+                },
+                child: KeyedSubtree(
+                  key: ValueKey(_selectedIndex),
+                  child: _selectedIndex == 0
+                      ? const _ActiveDownloadsView()
+                      : const _HistoryDownloadsView(),
+                ),
               ),
             ),
-          ),
-        ],
-      ),
+          ],
+        ),
       ),
     );
   }
@@ -409,45 +412,47 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         child: InkWell(
           borderRadius: AeroRadius.mdBorderRadius,
           onTap: () => setState(() => _selectedIndex = index),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          alignment: Alignment.center,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Text(
-                label,
-                style: AeroText.body.copyWith(
-                  color: isSelected ? aero.primary : aero.onSurfaceMuted,
-                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            alignment: Alignment.center,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  label,
+                  style: AeroText.body.copyWith(
+                    color: isSelected ? aero.primary : aero.onSurfaceMuted,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                  ),
                 ),
-              ),
-              if (count > 0) ...[
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 1.5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isSelected ? aero.primary : aero.surface3,
-                    borderRadius: AeroRadius.fullBorderRadius,
-                  ),
-                  child: Text(
-                    count.toString(),
-                    style: AeroText.caption.withTabularFigures().copyWith(
-                      color: isSelected ? aero.onPrimary : aero.onSurfaceMuted,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 11,
+                if (count > 0) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isSelected ? aero.primary : aero.surface3,
+                      borderRadius: AeroRadius.fullBorderRadius,
+                    ),
+                    child: Text(
+                      count.toString(),
+                      style: AeroText.caption.withTabularFigures().copyWith(
+                        color: isSelected
+                            ? aero.onPrimary
+                            : aero.onSurfaceMuted,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 11,
+                      ),
                     ),
                   ),
-                ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
-      ),
       ),
     );
   }
@@ -854,37 +859,40 @@ class _HistoryDownloadsViewState extends State<_HistoryDownloadsView> {
                           return SectionHeader(title: entry.title);
                         }
                         final item = entry as DownloadItem;
-                        return DownloadItemCard(
+                        return CompletionPop.recent(
+                          item,
                           key: ValueKey(item.id),
-                          item: item,
-                          isHistory: true,
-                          showCheckbox: showCheckboxes,
-                          isSelected: _selectedIds.contains(item.id),
-                          onSelectChanged: (checked) {
-                            setState(() {
-                              if (checked == true) {
-                                _selectedIds.add(item.id);
-                              } else {
-                                _selectedIds.remove(item.id);
-                              }
-                            });
-                          },
-                          onDelete: () => _handleDeleteSingle(context, item),
-                          onRetry:
-                              (item.status == DownloadStatus.failed ||
-                                  item.status == DownloadStatus.cancelled)
-                              ? () {
-                                  if (PlatformUtils.isMobile) {
-                                    context
-                                        .read<MobileDownloadProvider>()
-                                        .retryDownload(item.id);
-                                  } else {
-                                    context
-                                        .read<DownloadProvider>()
-                                        .retryDownload(item.id);
-                                  }
+                          child: DownloadItemCard(
+                            item: item,
+                            isHistory: true,
+                            showCheckbox: showCheckboxes,
+                            isSelected: _selectedIds.contains(item.id),
+                            onSelectChanged: (checked) {
+                              setState(() {
+                                if (checked == true) {
+                                  _selectedIds.add(item.id);
+                                } else {
+                                  _selectedIds.remove(item.id);
                                 }
-                              : null,
+                              });
+                            },
+                            onDelete: () => _handleDeleteSingle(context, item),
+                            onRetry:
+                                (item.status == DownloadStatus.failed ||
+                                    item.status == DownloadStatus.cancelled)
+                                ? () {
+                                    if (PlatformUtils.isMobile) {
+                                      context
+                                          .read<MobileDownloadProvider>()
+                                          .retryDownload(item.id);
+                                    } else {
+                                      context
+                                          .read<DownloadProvider>()
+                                          .retryDownload(item.id);
+                                    }
+                                  }
+                                : null,
+                          ),
                         );
                       },
                     ),
@@ -916,10 +924,7 @@ class _OemBatteryGuidanceBannerState extends State<_OemBatteryGuidanceBanner> {
     if (!PlatformUtils.isAndroid) return const SizedBox.shrink();
 
     final bannerData = context
-        .select<
-          PlatformSettingsProvider?,
-          ({bool show, String? manufacturer})
-        >(
+        .select<PlatformSettingsProvider?, ({bool show, String? manufacturer})>(
           (s) => s == null
               ? (show: false, manufacturer: null)
               : (
@@ -992,657 +997,5 @@ class _OemBatteryGuidanceBannerState extends State<_OemBatteryGuidanceBanner> {
         ],
       ),
     );
-  }
-}
-
-// =========================================================================
-// MobileDownloadItem
-// Retained for backward-compatibility with UI unit/stress tests:
-
-class MobileDownloadItem extends StatelessWidget {
-  final DownloadItem item;
-  final VoidCallback? onCancel;
-  final VoidCallback? onDelete;
-  final VoidCallback? onPause;
-  final VoidCallback? onResume;
-
-  const MobileDownloadItem({
-    super.key,
-    required this.item,
-    this.onCancel,
-    this.onDelete,
-    this.onPause,
-    this.onResume,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final aero = context.aero;
-    final isActive =
-        item.status == DownloadStatus.downloadingVideo ||
-        item.status == DownloadStatus.downloadingAudio ||
-        item.status == DownloadStatus.merging ||
-        item.status == DownloadStatus.pending ||
-        item.status == DownloadStatus.queued;
-    final isPaused = item.status == DownloadStatus.paused;
-    final isFailed = item.status == DownloadStatus.failed;
-    final isCompleted = item.status == DownloadStatus.completed;
-
-    return AeroCard(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(20),
-      onTap: isCompleted ? () => _handleOpenFile(context, item) : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ClipRRect(
-                borderRadius: AeroRadius.mdBorderRadius,
-                child: SizedBox(
-                  width: 86,
-                  height: 86,
-                  child: _buildThumbnail(context),
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: AeroText.titleSm.copyWith(
-                        fontWeight: FontWeight.bold,
-                        height: 1.3,
-                        color: aero.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      item.audioOnly ? 'Audio Download' : 'Video Download',
-                      style: TextStyle(
-                        color: aero.onSurfaceMuted,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (onCancel != null)
-                IconButton(
-                  icon: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: aero.surface3,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      Symbols.close_rounded,
-                      size: 16,
-                      color: aero.onSurfaceMuted,
-                    ),
-                  ),
-                  onPressed: onCancel,
-                  padding: const EdgeInsets.all(6),
-                  constraints: const BoxConstraints(
-                    minWidth: 44,
-                    minHeight: 44,
-                  ),
-                ),
-              if (onDelete != null)
-                IconButton(
-                  icon: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: aero.surface3,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      Symbols.delete_rounded,
-                      size: 16,
-                      color: aero.onSurfaceMuted,
-                    ),
-                  ),
-                  onPressed: onDelete,
-                  padding: const EdgeInsets.all(6),
-                  constraints: const BoxConstraints(
-                    minWidth: 44,
-                    minHeight: 44,
-                  ),
-                ),
-            ],
-          ),
-
-          if (isActive || isPaused) ...[
-            const SizedBox(height: 20),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: TweenAnimationBuilder<double>(
-                key: ValueKey('progress-${item.id}'),
-                duration: appMotionDuration(
-                  context,
-                  const Duration(milliseconds: 320),
-                ),
-                curve: AppMotion.decelerate,
-                tween: Tween<double>(begin: 0, end: item.progress),
-                builder: (context, value, _) {
-                  return LinearProgressIndicator(
-                    value: value > 0 ? value : null,
-                    backgroundColor: aero.surface3,
-                    valueColor: AlwaysStoppedAnimation(
-                      isPaused
-                          ? aero.warning
-                          : (item.status == DownloadStatus.merging
-                                ? Colors.orange
-                                : aero.primary),
-                    ),
-                    minHeight: 6,
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        () {
-                          final statusText = item.statusText;
-                          final phaseLabel =
-                              item.status == DownloadStatus.merging ||
-                              (statusText != null &&
-                                  (statusText.contains('audio') ||
-                                      statusText.contains('Merg') ||
-                                      statusText.contains('Convert') ||
-                                      statusText.contains('Finaliz')));
-                          if (phaseLabel) {
-                            return statusText ??
-                                (item.audioOnly
-                                    ? 'Converting audio...'
-                                    : 'Merging video + audio...');
-                          }
-                          final sizePart = item.totalBytes != null
-                              ? ' of ${_formatSize(item.totalBytes!)}'
-                              : '';
-                          return '${(item.progress * 100).toStringAsFixed(1)}%$sizePart';
-                        }(),
-                        style: TextStyle(
-                          color: item.status == DownloadStatus.merging
-                              ? Colors.orange
-                              : aero.onSurface,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        isPaused
-                            ? (item.statusText ?? 'Paused')
-                            : item.status == DownloadStatus.merging
-                            ? (item.statusText ?? 'Merging...')
-                            : (item.speed > 0
-                                  ? '${item.formattedSpeed}${item.eta > 0 ? ' • ETA ${item.formattedEta}' : ''}'
-                                  : (item.statusText ?? 'Processing...')),
-                        style: AeroText.tabularFigures(
-                          TextStyle(
-                            color: isPaused
-                                ? aero.warning
-                                : aero.onSurfaceMuted,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (isActive || isPaused)
-                  InkWell(
-                    onTap: isPaused ? (onResume ?? () {}) : (onPause ?? () {}),
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: (isPaused ? aero.warning : aero.primary)
-                            .withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: (isPaused ? aero.warning : aero.primary)
-                              .withValues(alpha: 0.2),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            isPaused
-                                ? Symbols.play_arrow_rounded
-                                : Symbols.pause_rounded,
-                            size: 18,
-                            color: isPaused ? aero.warning : aero.primary,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            isPaused ? 'Resume' : 'Pause',
-                            style: TextStyle(
-                              color: isPaused ? aero.warning : aero.primary,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-
-          if (isCompleted || isFailed) ...[
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                _buildStatusBadge(context),
-                if (isCompleted) ...[
-                  const SizedBox(width: 8),
-                  Text(
-                    _formatSize(item.totalBytes ?? 0),
-                    style: TextStyle(
-                      color: aero.onSurfaceMuted,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-                const Spacer(),
-                if (isCompleted) ...[
-                  IconButton(
-                    icon: Icon(
-                      Symbols.play_arrow_rounded,
-                      color: aero.primary,
-                      size: 22,
-                    ),
-                    tooltip: 'Open',
-                    onPressed: () => _handleOpenFile(context, item),
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    padding: const EdgeInsets.all(6),
-                  ),
-                  const SizedBox(width: 2),
-                  IconButton(
-                    icon: Icon(
-                      Symbols.share_rounded,
-                      color: aero.onSurfaceMuted,
-                      size: 18,
-                    ),
-                    tooltip: 'Share',
-                    onPressed: () => _handleShareFile(context, item),
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    padding: const EdgeInsets.all(6),
-                  ),
-                  const SizedBox(width: 2),
-                  IconButton(
-                    icon: Icon(
-                      Symbols.folder_open_rounded,
-                      color: aero.onSurfaceMuted,
-                      size: 19,
-                    ),
-                    tooltip: 'Show in folder',
-                    onPressed: () => _handleOpenFolder(context, item),
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    padding: const EdgeInsets.all(6),
-                  ),
-                  const SizedBox(width: 2),
-                  PopupMenuButton<String>(
-                    tooltip: 'More actions',
-                    icon: Icon(
-                      Symbols.more_vert_rounded,
-                      color: aero.onSurfaceMuted,
-                      size: 19,
-                    ),
-                    padding: const EdgeInsets.all(6),
-                    constraints: const BoxConstraints(
-                      minWidth: 44,
-                      minHeight: 44,
-                    ),
-                    onSelected: (value) {
-                      switch (value) {
-                        case 'open':
-                          _handleOpenFile(context, item);
-                          break;
-                        case 'open_with':
-                          _handleOpenFile(context, item, useChooser: true);
-                          break;
-                        case 'share':
-                          _handleShareFile(context, item);
-                          break;
-                        case 'show_folder':
-                          _handleOpenFolder(context, item);
-                          break;
-                        case 'delete':
-                          onDelete?.call();
-                          break;
-                      }
-                    },
-                    itemBuilder: (BuildContext context) => [
-                      const PopupMenuItem(
-                        value: 'open',
-                        child: Row(
-                          children: [
-                            Icon(Symbols.play_arrow_rounded, size: 20),
-                            SizedBox(width: 12),
-                            Text('Open'),
-                          ],
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'open_with',
-                        child: Row(
-                          children: [
-                            Icon(Symbols.open_in_new_rounded, size: 20),
-                            SizedBox(width: 12),
-                            Text('Open with...'),
-                          ],
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'share',
-                        child: Row(
-                          children: [
-                            Icon(Symbols.share_rounded, size: 20),
-                            SizedBox(width: 12),
-                            Text('Share'),
-                          ],
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'show_folder',
-                        child: Row(
-                          children: [
-                            Icon(Symbols.folder_open_rounded, size: 20),
-                            SizedBox(width: 12),
-                            Text('Show in folder'),
-                          ],
-                        ),
-                      ),
-                      if (onDelete != null)
-                        PopupMenuItem(
-                          value: 'delete',
-                          child: Row(
-                            children: [
-                              Icon(
-                                Symbols.delete_rounded,
-                                size: 20,
-                                color: aero.danger,
-                              ),
-                              const SizedBox(width: 12),
-                              Text(
-                                'Delete',
-                                style: TextStyle(color: aero.danger),
-                              ),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
-                if (isFailed && item.error != null)
-                  Expanded(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: () {
-                        ErrorDetailsDialog.show(
-                          context,
-                          error: item.error!,
-                          customTitle: 'Download Failed',
-                        );
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            Icon(
-                              Symbols.info_rounded,
-                              size: 14,
-                              color: aero.danger,
-                            ),
-                            const SizedBox(width: 4),
-                            Flexible(
-                              child: Text(
-                                item.error!,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.right,
-                                style: TextStyle(
-                                  color: aero.danger,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Future<void> _handleOpenFile(
-    BuildContext context,
-    DownloadItem item, {
-    bool useChooser = false,
-  }) async {
-    final filePath = item.savePath ?? item.outputPath;
-    final service = FileActionService();
-    final success = await service.openFile(filePath, useChooser: useChooser);
-
-    if (!success && context.mounted) {
-      final msg = service.lastError ?? 'Could not open file.';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(msg),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-      );
-    }
-  }
-
-  Future<void> _handleShareFile(BuildContext context, DownloadItem item) async {
-    final filePath = item.savePath ?? item.outputPath;
-    final service = FileActionService();
-    final success = await service.shareFile(filePath, title: item.title);
-
-    if (!success && context.mounted) {
-      final msg = service.lastError ?? 'Could not share file.';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(msg),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-      );
-    }
-  }
-
-  Future<void> _handleOpenFolder(
-    BuildContext context,
-    DownloadItem item,
-  ) async {
-    final targetPath = item.savePath ?? item.outputPath;
-    final service = FileActionService();
-    final success = await service.openFolder(targetPath);
-
-    if (!success && context.mounted) {
-      final msg = service.lastError ?? 'Could not open folder.';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(msg),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-      );
-    }
-  }
-
-  Widget _buildThumbnail(BuildContext context) {
-    final aero = context.aero;
-    final localPath = item.thumbnailPath;
-
-    if (localPath != null && item.thumbnailExists) {
-      return Image.file(
-        File(localPath),
-        fit: BoxFit.cover,
-        cacheWidth: 256,
-        errorBuilder: (_, __, ___) => _buildThumbnailFallback(aero),
-      );
-    }
-
-    if (item.thumbnailUrl != null && item.thumbnailUrl!.isNotEmpty) {
-      return Image.network(
-        item.thumbnailUrl!,
-        fit: BoxFit.cover,
-        cacheWidth: 256,
-        errorBuilder: (_, __, ___) => _buildThumbnailFallback(aero),
-      );
-    }
-
-    return _buildThumbnailFallback(aero);
-  }
-
-  Widget _buildThumbnailFallback(AeroColors aero) {
-    return Container(
-      color: aero.surface3,
-      child: Icon(
-        item.audioOnly ? Symbols.music_note_rounded : Symbols.movie_rounded,
-        color: aero.onSurfaceMuted,
-        size: 32,
-      ),
-    );
-  }
-
-  Widget _buildStatusBadge(BuildContext context) {
-    final aero = context.aero;
-
-    Color color;
-    String text;
-    IconData icon;
-
-    switch (item.status) {
-      case DownloadStatus.pending:
-        color = aero.onSurfaceMuted;
-        text = 'Pending';
-        icon = Symbols.schedule_rounded;
-        break;
-      case DownloadStatus.queued:
-        color = Colors.orange;
-        text = 'Queued';
-        icon = Symbols.queue_rounded;
-        break;
-      case DownloadStatus.downloadingVideo:
-        color = aero.primary;
-        text = 'Video';
-        icon = Symbols.videocam_rounded;
-        break;
-      case DownloadStatus.downloadingAudio:
-        color = aero.warning;
-        text = 'Audio';
-        icon = Symbols.music_note_rounded;
-        break;
-      case DownloadStatus.merging:
-        color = Colors.orange;
-        text = 'Merging';
-        icon = Symbols.merge_rounded;
-        break;
-      case DownloadStatus.completed:
-        color = aero.success;
-        text = 'Done';
-        icon = Symbols.check_circle_rounded;
-        break;
-      case DownloadStatus.failed:
-        color = aero.danger;
-        text = 'Failed';
-        icon = Symbols.error_rounded;
-        break;
-      case DownloadStatus.cancelled:
-        color = aero.onSurfaceMuted;
-        text = 'Cancelled';
-        icon = Symbols.cancel_rounded;
-        break;
-      case DownloadStatus.paused:
-        color = aero.warning;
-        text = 'Paused';
-        icon = Symbols.pause_circle_rounded;
-        break;
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 14, color: color),
-          const SizedBox(width: 6),
-          Text(
-            text,
-            style: TextStyle(
-              color: color,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _formatSize(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    if (bytes < 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 }

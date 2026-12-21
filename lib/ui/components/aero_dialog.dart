@@ -239,9 +239,15 @@ Future<T?> showAeroDialog<T>({
       ).animate(animation);
       return FadeTransition(
         opacity: curved,
-        child: ScaleTransition(
-          scale: Tween<double>(begin: 0.98, end: 1.0).animate(curved),
-          child: child,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, 0.035),
+            end: Offset.zero,
+          ).animate(curved),
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.97, end: 1.0).animate(curved),
+            child: child,
+          ),
         ),
       );
     },
@@ -281,6 +287,7 @@ Future<T?> showAeroSheet<T>({
     );
   }
 
+  final sheetMotion = readAppMotionDuration(context, AppMotion.medium);
   return showModalBottomSheet<T>(
     context: context,
     isDismissible: isDismissible,
@@ -288,6 +295,9 @@ Future<T?> showAeroSheet<T>({
     isScrollControlled: isScrollControlled,
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black.withValues(alpha: 0.54),
+    sheetAnimationStyle: sheetMotion == Duration.zero
+        ? AnimationStyle.noAnimation
+        : AnimationStyle(duration: sheetMotion, reverseDuration: sheetMotion),
     builder: (sheetContext) {
       return AeroSheet(
         titleText: titleText,

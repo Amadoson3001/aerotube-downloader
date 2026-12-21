@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/motion/motion.dart';
+import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/spacing.dart';
@@ -403,7 +405,9 @@ class _SearchScreenState extends State<SearchScreen> {
         horizontal: PlatformUtils.isMobile ? AeroSpace.lg : AeroSpace.xxl,
         vertical: AeroSpace.sm,
       ),
-      child: CustomScrollView(
+      child: MotionStaggerScope(
+        step: const Duration(milliseconds: 32),
+        child: CustomScrollView(
         slivers: [
           SliverToBoxAdapter(
             child: Padding(
@@ -444,12 +448,18 @@ class _SearchScreenState extends State<SearchScreen> {
             SliverList(
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: AeroSpace.sm),
-                    child: _MobileSearchRow(
-                      video: videos[index],
-                      onTap: () => _openConfig(videos[index]),
-                      onDownloadBest: () => _downloadBest(videos[index]),
+                  return MotionStaggerItem(
+                    key: ValueKey('search-motion-${videos[index].id}'),
+                    index: index,
+                    offsetY: 10,
+                    duration: AppMotion.medium,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: AeroSpace.sm),
+                      child: _MobileSearchRow(
+                        video: videos[index],
+                        onTap: () => _openConfig(videos[index]),
+                        onDownloadBest: () => _downloadBest(videos[index]),
+                      ),
                     ),
                   );
                 },
@@ -467,10 +477,16 @@ class _SearchScreenState extends State<SearchScreen> {
               ),
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  return _DesktopSearchCard(
-                    video: videos[index],
-                    onTap: () => _openConfig(videos[index]),
-                    onDownloadBest: () => _downloadBest(videos[index]),
+                  return MotionStaggerItem(
+                    key: ValueKey('search-motion-${videos[index].id}'),
+                    index: index,
+                    offsetY: 12,
+                    duration: AppMotion.medium,
+                    child: _DesktopSearchCard(
+                      video: videos[index],
+                      onTap: () => _openConfig(videos[index]),
+                      onDownloadBest: () => _downloadBest(videos[index]),
+                    ),
                   );
                 },
                 childCount: videos.length,
@@ -500,6 +516,7 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

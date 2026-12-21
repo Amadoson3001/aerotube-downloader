@@ -1,7 +1,7 @@
 import 'package:material_symbols_icons/symbols.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import '../../core/motion/motion.dart';
 import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
@@ -121,9 +121,7 @@ class _DownloadItemCardState extends State<DownloadItemCard>
     if (!widget.isHistory &&
         oldWidget.item.status != DownloadStatus.completed &&
         widget.item.status == DownloadStatus.completed) {
-      if (PlatformUtils.isAndroid) {
-        HapticFeedback.lightImpact();
-      }
+      AeroHaptics.success(context);
       final dur = readAppMotionDuration(context, AppMotion.medium);
       if (dur > Duration.zero) {
         _ensurePopAnimation();
