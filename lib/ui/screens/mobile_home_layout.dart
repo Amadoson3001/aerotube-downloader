@@ -124,7 +124,12 @@ class MobileShell extends StatelessWidget {
         ),
         bottomNavigationBar: isTabletOrWide
             ? null
-            : _AeroBottomNavBar(currentIndex: currentIndex, onTap: selectTab),
+            : RepaintBoundary(
+                child: _AeroBottomNavBar(
+                  currentIndex: currentIndex,
+                  onTap: selectTab,
+                ),
+              ),
       ),
     );
   }
@@ -147,7 +152,7 @@ class _AeroBottomNavBar extends StatelessWidget {
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
 
     // Active download badge count
-    final activeCount = PlatformUtils.isAndroid
+    final activeCount = PlatformUtils.isMobile
         ? context.select<MobileDownloadProvider, int>(
             (p) => p.activeDownloadsCount,
           )
@@ -166,11 +171,6 @@ class _AeroBottomNavBar extends StatelessWidget {
           final item = _destinations[index];
           final isSelected = currentIndex == index;
           final badge = item.hasBadge ? activeCount : 0;
-          final pillColor = Color.lerp(
-            Colors.transparent,
-            colors.primarySoft,
-            isSelected ? 1.0 : 0.0,
-          );
 
           return Expanded(
             child: Semantics(
@@ -192,13 +192,23 @@ class _AeroBottomNavBar extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         // Icon inside a pill indicator when selected. The pill
-                        // width glides with a velocity-preserving spring and may
-                        // briefly overshoot on release without clipping labels.
+                        // width, fill, and icon tint glide with a single spring.
                         AeroSpringBuilder(
                           value: isSelected ? 1.0 : 0.0,
                           builder: (context, progress, _) {
+                            final t = progress.clamp(0.0, 1.0);
                             final width =
                                 (40.0 + 16.0 * progress).clamp(36.0, 62.0);
+                            final pillColor = Color.lerp(
+                              Colors.transparent,
+                              colors.primarySoft,
+                              t,
+                            );
+                            final iconColor = Color.lerp(
+                              colors.onSurfaceMuted,
+                              colors.primary,
+                              t,
+                            );
                             return Container(
                               width: width,
                               height: 32,
@@ -217,9 +227,7 @@ class _AeroBottomNavBar extends StatelessWidget {
                                         : item.iconOutlined,
                                     fill: isSelected ? 1 : 0,
                                     size: 22,
-                                    color: isSelected
-                                        ? colors.primary
-                                        : colors.onSurfaceMuted,
+                                    color: iconColor,
                                   ),
                                   if (badge > 0)
                                     Positioned(
@@ -276,7 +284,7 @@ class _MobileNavigationRail extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.aero;
 
-    final activeCount = PlatformUtils.isAndroid
+    final activeCount = PlatformUtils.isMobile
         ? context.select<MobileDownloadProvider, int>(
             (p) => p.activeDownloadsCount,
           )

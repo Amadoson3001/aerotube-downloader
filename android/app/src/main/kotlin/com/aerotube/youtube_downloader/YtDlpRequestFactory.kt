@@ -29,6 +29,12 @@ data class DownloadJob(
     val tempDir: String? = null,
     /** null → omit --print-to-file. */
     val printToFile: String? = null,
+    /** Preferred merge container ("mp4", "mkv", "webm", etc.); null defaults to "mp4". */
+    val mergeOutputFormat: String? = null,
+    /** true when bundled libaria2c.so is initialized and ready for direct HTTP(S) acceleration. */
+    val aria2cAvailable: Boolean = false,
+    /** Optional path to bundled CA certificate bundle for aria2c HTTPS verification. */
+    val aria2cCaCertPath: String? = null,
 )
 
 /**
@@ -98,6 +104,7 @@ enum class PlayerClient { Default, Fallback }
 object YtDlpRequestFactory {
 
     private const val DUAL_STREAM_DEFAULT = "bestvideo+bestaudio/best"
+    private val ALLOWED_MERGE_CONTAINERS = setOf("mp4", "mkv", "webm", "ogg", "flv")
 
     /**
      * Args for a download. [client] = [PlayerClient.Default] uses yt-dlp web
@@ -143,6 +150,8 @@ object YtDlpRequestFactory {
         options += YtDlpArg.Opt("--retries", "10")
         options += YtDlpArg.Opt("--fragment-retries", "10")
         options += YtDlpArg.Opt("--file-access-retries", "3")
+        options += YtDlpArg.Opt("--extractor-retries", "3")
+        options += YtDlpArg.Opt("--retry-sleep", "exp=1:30")
         options += YtDlpArg.Flag("--no-playlist")
         options += YtDlpArg.Flag("--no-warnings")
         options += YtDlpArg.Flag("--newline")
@@ -156,6 +165,29 @@ object YtDlpRequestFactory {
         val concurrent = job.concurrentFragments
         if (concurrent != null && concurrent > 0) {
             options += YtDlpArg.Opt("--concurrent-fragments", concurrent.toString())
+        }
+
+        // Scope aria2c strictly to direct HTTP(S)/FTP(S) streams — never HLS/DASH
+        // manifests (avoids manifest quirks and GHSA-vx4q-3cr2-7cg2).
+        // yt-dlp accepts keys http|ftp|m3u8|dash|rtmp (http covers https, ftp covers ftps).
+        if (job.aria2cAvailable) {
+            val ariaConnections = (job.concurrentFragments ?: 8).coerceIn(2, 8)
+            val cert = job.aria2cCaCertPath?.takeIf { it.isNotBlank() }
+            val certArg = if (cert != null) {
+                if (cert.any { it.isWhitespace() || it == '"' }) {
+                    val escaped = cert.replace("\\", "\\\\").replace("\"", "\\\"")
+                    " --ca-certificate=\"$escaped\""
+                } else {
+                    " --ca-certificate=$cert"
+                }
+            } else {
+                ""
+            }
+            options += YtDlpArg.Opt("--downloader", "http,ftp:libaria2c.so")
+            options += YtDlpArg.Opt(
+                "--downloader-args",
+                "aria2c:-x $ariaConnections -s $ariaConnections -k 1M --file-allocation=none --max-tries=5 --retry-wait=2 --summary-interval=1 --console-log-level=warn$certArg"
+            )
         }
 
         // Keep .part files out of public Gallery via a private temp dir.
@@ -175,6 +207,8 @@ object YtDlpRequestFactory {
             )
         }
 
+        val langs = job.subtitleLanguages?.filter { it.isNotEmpty() }
+
         // Post-processing requires FFmpeg. Skip merge/extract/embed when
         // unavailable so the download itself completes instead of dying in
         // post-processing.
@@ -190,7 +224,22 @@ object YtDlpRequestFactory {
                 // muxed — omit --merge-output-format entirely.
                 val needsMerge = format.contains('+')
                 if (needsMerge) {
-                    options += YtDlpArg.Opt("--merge-output-format", "mp4")
+                    val requested = job.mergeOutputFormat?.lowercase()
+                    var container = if (requested != null && requested in ALLOWED_MERGE_CONTAINERS) {
+                        requested
+                    } else if (requested == null && job.targetHeight != null && job.targetHeight > 1080) {
+                        "mkv"
+                    } else {
+                        "mp4"
+                    }
+                    // WebM cannot embed thumbnails or arbitrary subtitle tracks cleanly.
+                    if (container == "webm" && (job.embedThumbnail || (job.embedSubs && !langs.isNullOrEmpty()))) {
+                        container = "mkv"
+                    }
+                    options += YtDlpArg.Opt("--merge-output-format", container)
+                    if (container == "mp4") {
+                        options += YtDlpArg.Opt("--postprocessor-args", "Merger+ffmpeg_o:-movflags +faststart")
+                    }
                 }
             }
         }
@@ -199,7 +248,6 @@ object YtDlpRequestFactory {
             options += YtDlpArg.Opt("--download-archive", job.archivePath)
         }
 
-        val langs = job.subtitleLanguages?.filter { it.isNotEmpty() }
         if (!langs.isNullOrEmpty()) {
             options += YtDlpArg.Opt("--sub-langs", langs.joinToString(","))
             options += YtDlpArg.Flag("--write-subs")
@@ -215,6 +263,7 @@ object YtDlpRequestFactory {
         // Embeds may apply to progressive files too; gate only on ffmpeg.
         if (job.embedThumbnail && job.ffmpegAvailable) {
             options += YtDlpArg.Flag("--write-thumbnail")
+            options += YtDlpArg.Opt("--convert-thumbnails", "jpg")
             options += YtDlpArg.Flag("--embed-thumbnail")
         }
 
@@ -286,37 +335,86 @@ object YtDlpRequestFactory {
     /**
      * Resolve the effective -f format string.
      *
-     * - audioOnly → caller format, else `bestaudio`.
-     * - !ffmpegAvailable and dual-stream (+) → coerce to progressive mp4.
-     * - targetHeight with auto/default format → progressive height ladder.
+     * - audioOnly → caller format, else non-HLS m4a-preferring `bestaudio`.
+     * - !ffmpegAvailable → progressive mp4 fallback (never emit `+`).
+     * - ffmpegAvailable with targetHeight/auto → non-HLS adaptive ladder
+     *   (H.264+AAC up to 1080p, VP9+Opus above 1080p).
      * - explicit formatId is left alone (caller owns it).
      */
     private fun resolveFormat(job: DownloadJob): String {
         val raw = job.format?.takeIf { it.isNotEmpty() }
 
         if (job.audioOnly) {
-            return raw ?: "bestaudio"
-        }
-
-        var resolved = raw
-        if (!job.ffmpegAvailable && resolved != null && resolved.contains('+')) {
-            // Do not pass merge format through when ffmpeg is unavailable.
-            resolved = "best[ext=mp4]/best"
+            return raw ?: "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio"
         }
 
         val height = job.targetHeight
-        if (height != null && height > 0 && isAutoOrDefaultFormat(raw)) {
-            // Progressive auto-select: avoids merge and works without DASH
-            // when the caller did not pin an explicit formatId.
-            return "best[height<=$height][ext=mp4]/best[height<=$height]/best[ext=mp4]/best"
+        if (!job.ffmpegAvailable) {
+            var resolved = raw
+            if (resolved != null && resolved.contains('+')) {
+                // Do not pass merge format through when ffmpeg is unavailable.
+                resolved = "best[ext=mp4]/best"
+            }
+            if (height != null && height > 0 && isAutoOrDefaultFormat(raw)) {
+                return "best[height<=$height][ext=mp4]/best[height<=$height]/best[ext=mp4]/best"
+            }
+            return resolved ?: "best"
         }
 
-        return resolved ?: "best"
+        if (height != null && height > 0 && isAutoOrDefaultFormat(raw)) {
+            return if (height <= 1080) {
+                "bestvideo[height<=$height][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[height<=$height][ext=mp4][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[height<=$height][protocol^=http]+bestaudio[protocol^=http]/best[height<=$height][ext=mp4]/best[height<=$height]/best"
+            } else {
+                "bestvideo[height<=$height][vcodec^=vp9][protocol^=http]+bestaudio[ext=webm][protocol^=http]/bestvideo[height<=$height][protocol^=http]+bestaudio[protocol^=http]/best[height<=$height]/best"
+            }
+        }
+
+        if (raw == null) {
+            return "bestvideo[height<=1080][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[protocol^=http]+bestaudio[protocol^=http]/best[ext=mp4]/best"
+        }
+
+        return raw
     }
 
     /** null/empty, factory default "best", or the dual-stream default. */
     private fun isAutoOrDefaultFormat(format: String?): Boolean {
         if (format.isNullOrEmpty()) return true
         return format == "best" || format == DUAL_STREAM_DEFAULT
+    }
+
+    private val aria2cDlRegex = Regex("""DL:([^\s\]]+)""")
+    private val aria2cEtaRegex = Regex("""ETA:([^\s\]]+)""")
+    private val ytdlpSpeedRegex = Regex("""at\s+([0-9.]+\s*[KMG]?i?B/s)""", RegexOption.IGNORE_CASE)
+    private val ytdlpEtaRegex = Regex("""ETA\s+(\d+:\d+(?::\d+)?)""")
+
+    /** Formats a raw yt-dlp / aria2c stdout line for foreground notifications. */
+    fun formatNotificationStatus(line: String): String? {
+        if (line.isBlank()) return null
+        val lower = line.lowercase()
+        return when {
+            lower.contains("[merger]") || lower.contains("merging formats") -> "Merging video & audio..."
+            lower.contains("[extractaudio]") -> "Converting audio..."
+            lower.contains("[embedthumbnail]") || lower.contains("writing thumbnail") -> "Embedding thumbnail..."
+            lower.contains("[metadata]") -> "Writing metadata..."
+            line.contains("[#") && (line.contains("DL:") || line.contains("%)")) -> {
+                val dl = aria2cDlRegex.find(line)?.groupValues?.getOrNull(1)
+                val eta = aria2cEtaRegex.find(line)?.groupValues?.getOrNull(1)
+                buildString {
+                    append("Downloading")
+                    if (!dl.isNullOrBlank()) append(" · $dl/s")
+                    if (!eta.isNullOrBlank()) append(" · ETA $eta")
+                }
+            }
+            lower.contains("[download]") && lower.contains("%") -> {
+                val speed = ytdlpSpeedRegex.find(line)?.groupValues?.getOrNull(1)
+                val eta = ytdlpEtaRegex.find(line)?.groupValues?.getOrNull(1)
+                buildString {
+                    append("Downloading")
+                    if (!speed.isNullOrBlank()) append(" · $speed")
+                    if (!eta.isNullOrBlank()) append(" · ETA $eta")
+                }
+            }
+            else -> null
+        }
     }
 }

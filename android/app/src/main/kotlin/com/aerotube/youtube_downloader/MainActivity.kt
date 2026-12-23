@@ -1090,6 +1090,7 @@ class MainActivity : FlutterActivity() {
                             val targetHeight = call.argument<Int>("target_height")
                             val audioQuality = call.argument<String>("audio_quality")
                             val concurrentFragments = call.argument<Int>("concurrent_fragments")
+                            val mergeOutputFormat = call.argument<String>("merge_output_format")
 
                             if (url == null || outputPath == null) {
                                 safeError("INVALID_ARGUMENT", "URL and output_path are required", null)
@@ -1099,6 +1100,8 @@ class MainActivity : FlutterActivity() {
                             val id = processId ?: "download_${System.currentTimeMillis()}"
                             YtDlpEngine.ensureInit(applicationContext)
                             val ffmpegAvailable = YtDlpEngine.ensureFfmpeg()
+                            val aria2cAvailable = YtDlpEngine.ensureAria2c(applicationContext)
+                            val aria2cCaCertPath = if (aria2cAvailable) YtDlpEngine.sslCertFilePath(applicationContext) else null
                             val job = DownloadJob(
                                 url = url,
                                 outputPath = outputPath,
@@ -1115,7 +1118,7 @@ class MainActivity : FlutterActivity() {
                                 audioOnly = audioOnly,
                                 targetHeight = targetHeight,
                                 audioQuality = audioQuality,
-                                // null → engine defaults to 4 (cellular-safe).
+                                // null → engine defaults to 8 (shared ceiling 12).
                                 concurrentFragments = concurrentFragments,
                                 // Use same-filesystem hidden temp dir (with .nomedia) so finished
                                 // downloads complete via instant O(1) rename() instead of copying
@@ -1123,7 +1126,10 @@ class MainActivity : FlutterActivity() {
                                 tempDir = YtDlpEngine.resolveSameFsTempDir(applicationContext, outputPath),
                                 // printToFile owned by YtDlpEngine.startDownload
                                 // (per-process path oracle in cacheDir).
-                                printToFile = null
+                                printToFile = null,
+                                mergeOutputFormat = mergeOutputFormat,
+                                aria2cAvailable = aria2cAvailable,
+                                aria2cCaCertPath = aria2cCaCertPath
                             )
 
                             // Ensure FGS is running so the download has a notification

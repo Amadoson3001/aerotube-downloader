@@ -13,6 +13,7 @@ import '../../models/playlist_info.dart';
 import '../../models/video_info.dart';
 import '../../providers/mobile_download_provider.dart';
 import '../../providers/navigation_provider.dart';
+import '../../providers/platform_settings_provider.dart';
 import '../../providers/video_provider.dart';
 import '../components/components.dart';
 import '../widgets/mobile_video_configuration_widget.dart';
@@ -44,6 +45,7 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
   Future<void> _startDownload() async {
     final videoProvider = context.read<VideoProvider>();
     final downloadProvider = context.read<MobileDownloadProvider>();
+    final settingsProvider = context.read<PlatformSettingsProvider>();
 
     if (videoProvider.videoInfo == null) return;
 
@@ -53,6 +55,10 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
         .toList();
 
     final estimatedSize = videoProvider.totalEstimatedDownloadSize;
+    final mergeContainer = videoProvider.resolvedMergeContainer(
+      embedThumbnail: settingsProvider.embedThumbnail,
+      embedSubtitles: videoProvider.embedSubtitles,
+    );
     // H18: only claim success after the provider actually queues the item.
     final queued = await downloadProvider.addDownload(
       url: videoProvider.currentUrl,
@@ -70,6 +76,9 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
         'embedSubtitles': videoProvider.embedSubtitles,
         'subtitleLanguages': selectedSubtitleLanguages,
         'estimatedFileSize': estimatedSize > 0 ? estimatedSize : null,
+        'mergeOutputFormat': mergeContainer,
+        'sponsorBlock': settingsProvider.sponsorBlockEnabled,
+        'useDownloadArchive': settingsProvider.useDownloadArchive,
       },
     );
 
@@ -282,12 +291,7 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
     VideoProvider videoProvider,
     int index,
   ) {
-    return MotionStaggerItem(
-      key: ValueKey('playlist-motion-${video.id}'),
-      index: index,
-      offsetY: 8,
-      duration: AppMotion.medium,
-      child: AeroCard(
+    final card = AeroCard(
       selected: video.isSelected,
       borderRadius: AeroRadius.mdBorderRadius,
       backgroundColor: video.isSelected ? aero.primarySoft : aero.surface1,
@@ -372,8 +376,30 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
           ),
         ],
       ),
-      ),
     );
+    if (index >= 6) return card;
+    return MotionStaggerItem(
+      key: ValueKey('playlist-motion-${video.id}'),
+      index: index,
+      offsetY: 8,
+      duration: AppMotion.medium,
+      child: card,
+    );
+  }
+
+  int? _targetHeightForDefaultQuality(String quality) {
+    switch (quality) {
+      case '4K':
+        return 2160;
+      case '1080p':
+        return 1080;
+      case '720p':
+        return 720;
+      case '480p':
+        return 480;
+      default:
+        return null;
+    }
   }
 
   Future<void> _startPlaylistDownloads(
@@ -381,9 +407,14 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
     VideoProvider videoProvider,
   ) async {
     final downloadProvider = context.read<MobileDownloadProvider>();
+    final settingsProvider = context.read<PlatformSettingsProvider>();
     final selectedVideos = playlist.videos.where((v) => v.isSelected).toList();
 
     if (selectedVideos.isEmpty) return;
+
+    final defaultQuality = settingsProvider.defaultQuality;
+    final audioOnly = defaultQuality == 'Audio Only';
+    final targetHeight = _targetHeightForDefaultQuality(defaultQuality);
 
     // PF10 fix (mobile parity): single batched enqueue instead of one
     // addDownload call per video (N Hive writes + N UI rebuilds).
@@ -393,13 +424,15 @@ class _MobileResultScreenState extends State<MobileResultScreen> {
             (v) => (url: v.url, title: v.title, thumbnailUrl: v.thumbnailUrl),
           )
           .toList(),
-      mode: DownloadMode.videoWithAudio,
+      mode: audioOnly ? DownloadMode.audioOnly : DownloadMode.videoWithAudio,
       options: {
         'audioFormatId': null,
-        'targetHeight': null,
-        'audioQuality': '0',
+        if (targetHeight != null) 'targetHeight': targetHeight,
+        'audioQuality': AudioQuality.high.ytdlpValue,
         'embedSubtitles': false,
         'subtitleLanguages': <String>[],
+        'sponsorBlock': settingsProvider.sponsorBlockEnabled,
+        'useDownloadArchive': settingsProvider.useDownloadArchive,
       },
     );
 

@@ -66,7 +66,8 @@ class _AeroSpringBuilderImpl extends StatefulWidget {
 
 class _AeroSpringBuilderState extends State<_AeroSpringBuilderImpl>
     with SingleTickerProviderStateMixin {
-  late final AeroSpringController _controller;
+  AeroSpringController? _controller;
+  late double _staticValue;
   bool _hasDependencies = false;
 
   AeroSpringBuilder get _config => widget.config;
@@ -83,15 +84,19 @@ class _AeroSpringBuilderState extends State<_AeroSpringBuilderImpl>
     return widget.policy.spring(noBounce: _config.noBounce);
   }
 
-  @override
-  void initState() {
-    super.initState();
-    _controller = AeroSpringController(
+  AeroSpringController _ensureController() {
+    return _controller ??= AeroSpringController(
       vsync: this,
-      value: _config.initialValue ?? _config.value,
+      value: _staticValue,
       spring: _resolveSpring(),
       onSettled: () => _config.onSettled?.call(),
     );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _staticValue = _config.initialValue ?? _config.value;
   }
 
   @override
@@ -102,42 +107,55 @@ class _AeroSpringBuilderState extends State<_AeroSpringBuilderImpl>
     final target = _config.value;
     if (!_animate ||
         _config.initialValue == null ||
-        (_controller.value - target).abs() <= 1e-6) {
-      _controller.snapTo(target);
+        (_staticValue - target).abs() <= 1e-6) {
+      _staticValue = target;
+      _controller?.snapTo(target);
     } else {
-      _controller.animateTo(target);
+      _ensureController().animateTo(target);
     }
   }
 
   @override
   void didUpdateWidget(covariant _AeroSpringBuilderImpl oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _controller.onSettled = () => _config.onSettled?.call();
     final oldConfig = oldWidget.config;
     final config = _config;
     final animate = _animate;
     final valueChanged = (oldConfig.value - config.value).abs() > 1e-9;
-    _controller.setSpring(
-      _resolveSpring(),
-      retarget: animate && !valueChanged && _controller.isAnimating,
-    );
+    final existing = _controller;
+
+    if (existing != null) {
+      existing.onSettled = () => _config.onSettled?.call();
+      existing.setSpring(
+        _resolveSpring(),
+        retarget: animate && !valueChanged && existing.isAnimating,
+      );
+    }
+
     if (!animate) {
-      if (_controller.isAnimating ||
-          (_controller.value - config.value).abs() > 1e-9 ||
-          (_controller.target - config.value).abs() > 1e-9) {
-        _controller.snapTo(config.value);
+      _staticValue = config.value;
+      if (existing != null &&
+          (existing.isAnimating ||
+              (existing.value - config.value).abs() > 1e-9 ||
+              (existing.target - config.value).abs() > 1e-9)) {
+        existing.snapTo(config.value);
       }
       return;
     }
+
+    final currentTarget = existing?.target ?? _staticValue;
+    final currentValue = existing?.value ?? _staticValue;
+    final isAnimating = existing?.isAnimating ?? false;
+
     if (!valueChanged &&
         oldConfig.snap == config.snap &&
-        (_controller.target - config.value).abs() <= 1e-6) {
+        (currentTarget - config.value).abs() <= 1e-6) {
       return;
     }
-    if ((_controller.target - config.value).abs() > 1e-6 ||
-        (!_controller.isAnimating &&
-            (_controller.value - config.value).abs() > 1e-4)) {
-      _controller.animateTo(config.value);
+    if ((currentTarget - config.value).abs() > 1e-6 ||
+        (!isAnimating && (currentValue - config.value).abs() > 1e-4)) {
+      _staticValue = currentValue;
+      _ensureController().animateTo(config.value);
     }
   }
 
@@ -152,17 +170,26 @@ class _AeroSpringBuilderState extends State<_AeroSpringBuilderImpl>
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null) {
+      return _config.builder(
+        context,
+        _config.clampOutput ? _clamp(_staticValue) : _staticValue,
+        _config.child,
+      );
+    }
     return AnimatedBuilder(
-      animation: _controller,
+      animation: controller,
       child: _config.child,
       builder: (context, child) {
-        final raw = _controller.value;
+        final raw = controller.value;
+        _staticValue = raw;
         return _config.builder(
           context,
           _config.clampOutput ? _clamp(raw) : raw,

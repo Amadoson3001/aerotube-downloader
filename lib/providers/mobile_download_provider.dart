@@ -54,6 +54,13 @@ class MobileDownloadProvider extends ChangeNotifier
     r'at\s+([0-9]*\.?[0-9]+)\s*([KMG]?i?)B/s',
     caseSensitive: false,
   );
+  static final RegExp _aria2SpeedRegex = RegExp(
+    r'DL:\s*([0-9]*\.?[0-9]+)\s*([KMG]?i?)B',
+    caseSensitive: false,
+  );
+  static final RegExp _aria2LineRegex = RegExp(
+    r'\[#[0-9a-fA-F]{6}\s+([^\s(]+)\((\d+(?:\.\d+)?)%\)(?:.*?DL:(\S+))?(?:.*?ETA:([^\s\]]+))?',
+  );
   static final RegExp _percentRegex = RegExp(r'(\d+\.?\d*)%');
   static final RegExp _sizeRegex = RegExp(r'of\s+([0-9.]+\s*[KMG]i?B)');
   static final RegExp _speedTextRegex = RegExp(r'at\s+([0-9.]+\s*[KMG]?i?B/s)');
@@ -61,10 +68,8 @@ class MobileDownloadProvider extends ChangeNotifier
   static final RegExp _whitespaceRegex = RegExp(r'\s+');
   static final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // Per-download foreground notification throttle so progress ticks don't spam
-  // Android Binder IPC (native DownloadService also throttles at 1 Hz).
+  // Per-download last foreground phase notification timestamp.
   final Map<String, DateTime> _lastFgNotifyAt = {};
-  static const Duration _fgNotifyThrottle = Duration(milliseconds: 1000);
 
   // Cached temp dir path & short-TTL disk-space cache.
   String? _cachedTempDirPath;
@@ -812,8 +817,13 @@ class MobileDownloadProvider extends ChangeNotifier
             ?.map((e) => e.toString())
             .toList(),
         embedSubtitles: options?['embedSubtitles'] as bool? ?? false,
-        sponsorBlock: options?['sponsorBlock'] as bool? ?? false,
-        useDownloadArchive: options?['useDownloadArchive'] as bool? ?? false,
+        sponsorBlock: options?['sponsorBlock'] as bool? ??
+            _settingsProvider?.sponsorBlockEnabled ??
+            false,
+        useDownloadArchive: options?['useDownloadArchive'] as bool? ??
+            _settingsProvider?.useDownloadArchive ??
+            false,
+        mergeOutputFormat: options?['mergeOutputFormat'] as String?,
         totalBytes: normalizedSize,
       );
 
@@ -904,9 +914,13 @@ class MobileDownloadProvider extends ChangeNotifier
                 ?.map((e) => e.toString())
                 .toList(),
             embedSubtitles: options?['embedSubtitles'] as bool? ?? false,
-            sponsorBlock: options?['sponsorBlock'] as bool? ?? false,
-            useDownloadArchive:
-                options?['useDownloadArchive'] as bool? ?? false,
+            sponsorBlock: options?['sponsorBlock'] as bool? ??
+                _settingsProvider?.sponsorBlockEnabled ??
+                false,
+            useDownloadArchive: options?['useDownloadArchive'] as bool? ??
+                _settingsProvider?.useDownloadArchive ??
+                false,
+            mergeOutputFormat: options?['mergeOutputFormat'] as String?,
             totalBytes: normalizedSize,
           ),
         );
@@ -1158,6 +1172,7 @@ class MobileDownloadProvider extends ChangeNotifier
             : null,
         embedSubtitles: item.embedSubtitles,
         subtitleLanguages: item.subtitleLanguages,
+        mergeOutputFormat: item.mergeOutputFormat,
       );
 
       if (processId != null) {
@@ -1256,14 +1271,16 @@ class MobileDownloadProvider extends ChangeNotifier
       }
 
       // youtubedl-android only invokes the progress callback for `[download] X%`
-      // lines — Destination / Merger / ExtractAudio never arrive. Dual-stream
-      // downloads therefore report video 0→100%, then audio 0→100% with no
-      // line that flips the phase. Detect the second stream by the progress
-      // reset after the first stream finished.
+      // / aria2c lines — Destination / Merger / ExtractAudio often never arrive.
+      // Only apply the 0-70% / 70-95% dual-stream bands when merging two streams.
+      final isDualStream = !item.audioOnly &&
+          (item.audioFormatId != null ||
+              item.formatId == null ||
+              item.formatId!.contains('+'));
       final isRestarting = (item.statusText ?? '').contains('Restarting');
       final isSecondStream =
+          isDualStream &&
           rawProgress >= 0 &&
-          !item.audioOnly &&
           (prevNative >= 0.95 || item.progress >= 0.68) &&
           nativeProgress < 0.85 &&
           nextStatus != DownloadStatus.merging;
@@ -1296,7 +1313,8 @@ class MobileDownloadProvider extends ChangeNotifier
           readableStatus = 'Merging video + audio...';
           parsedProgress = max(parsedProgress, 0.96);
         }
-      } else if (nextStatus == DownloadStatus.downloadingAudio &&
+      } else if (isDualStream &&
+          nextStatus == DownloadStatus.downloadingAudio &&
           item.status == DownloadStatus.downloadingAudio &&
           item.progress > 0.70) {
         // Already in the audio band — keep mapping.
@@ -1306,7 +1324,7 @@ class MobileDownloadProvider extends ChangeNotifier
           readableStatus = 'Merging video + audio...';
           parsedProgress = max(parsedProgress, 0.96);
         }
-      } else if (!item.audioOnly &&
+      } else if (isDualStream &&
           nextStatus != DownloadStatus.downloadingAudio) {
         // Video half of a dual-stream download fills 0–70%. Mapping it 1:1
         // shows ~99%, then the audio phase snaps the bar back to 70%.
@@ -1373,14 +1391,11 @@ class MobileDownloadProvider extends ChangeNotifier
       if (controller != null && !controller.isClosed) {
         controller.add(_downloads[index].progress);
       }
-      // Throttle Dart -> native foreground notification progress IPC to 1 Hz
-      // (unless phase/status changed) to prevent 10-20 Hz Binder IPC spam.
-      final nowFg = DateTime.now();
-      final lastFg = _lastFgNotifyAt[downloadId];
-      if (statusChanged ||
-          lastFg == null ||
-          nowFg.difference(lastFg) >= _fgNotifyThrottle) {
-        _lastFgNotifyAt[downloadId] = nowFg;
+      // YtDlpEngine.kt already reports steady-state progress directly to
+      // DownloadService in Kotlin. Forward from Dart only on phase changes
+      // (e.g. entering Merging) to eliminate redundant Binder IPC every second.
+      if (statusChanged) {
+        _lastFgNotifyAt[downloadId] = DateTime.now();
         unawaited(
           _foregroundService
               .updateProgress(
@@ -2133,7 +2148,8 @@ class MobileDownloadProvider extends ChangeNotifier
     final numericSpeed = double.tryParse(trimmed);
     if (numericSpeed != null && numericSpeed > 0) return numericSpeed;
 
-    final speedMatch = _speedBytesRegex.firstMatch(line);
+    final speedMatch =
+        _speedBytesRegex.firstMatch(line) ?? _aria2SpeedRegex.firstMatch(line);
     if (speedMatch == null) return null;
 
     final value = double.tryParse(speedMatch.group(1) ?? '');
@@ -2245,6 +2261,18 @@ class MobileDownloadProvider extends ChangeNotifier
     }
     if (lower.contains('[info]') && lower.contains('format')) {
       return 'Resolving formats...';
+    }
+
+    // Parse aria2c progress line: [#abc123 45MiB/100MiB(45%) CN:8 DL:6.2MiB ETA:9s]
+    final ariaMatch = _aria2LineRegex.firstMatch(line);
+    if (ariaMatch != null) {
+      final percent = ariaMatch.group(2);
+      final dl = ariaMatch.group(3);
+      final eta = ariaMatch.group(4);
+      final parts = <String>['$percent%'];
+      if (dl != null && dl.isNotEmpty) parts.add('$dl/s');
+      if (eta != null && eta.isNotEmpty) parts.add('ETA $eta');
+      return parts.join(' · ');
     }
 
     // Parse actual download progress line: [download]  45.2% of 150.00MiB at  5.00MiB/s ETA 00:30

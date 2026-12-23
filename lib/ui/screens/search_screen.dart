@@ -176,6 +176,8 @@ class _SearchScreenState extends State<SearchScreen> {
             if (targetHeight != null) 'targetHeight': targetHeight,
             'audioQuality': AudioQuality.high.ytdlpValue,
             'embedSubtitles': false,
+            'sponsorBlock': settingsProvider.sponsorBlockEnabled,
+            'useDownloadArchive': settingsProvider.useDownloadArchive,
           },
         );
         if (mounted) {
@@ -448,19 +450,21 @@ class _SearchScreenState extends State<SearchScreen> {
             SliverList(
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
+                  final row = Padding(
+                    padding: const EdgeInsets.only(bottom: AeroSpace.sm),
+                    child: _MobileSearchRow(
+                      video: videos[index],
+                      onTap: () => _openConfig(videos[index]),
+                      onDownloadBest: () => _downloadBest(videos[index]),
+                    ),
+                  );
+                  if (index >= 6) return row;
                   return MotionStaggerItem(
                     key: ValueKey('search-motion-${videos[index].id}'),
                     index: index,
                     offsetY: 10,
                     duration: AppMotion.medium,
-                    child: Padding(
-                      padding: const EdgeInsets.only(bottom: AeroSpace.sm),
-                      child: _MobileSearchRow(
-                        video: videos[index],
-                        onTap: () => _openConfig(videos[index]),
-                        onDownloadBest: () => _downloadBest(videos[index]),
-                      ),
-                    ),
+                    child: row,
                   );
                 },
                 childCount: videos.length,
@@ -477,16 +481,18 @@ class _SearchScreenState extends State<SearchScreen> {
               ),
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
+                  final card = _DesktopSearchCard(
+                    video: videos[index],
+                    onTap: () => _openConfig(videos[index]),
+                    onDownloadBest: () => _downloadBest(videos[index]),
+                  );
+                  if (index >= 6) return card;
                   return MotionStaggerItem(
                     key: ValueKey('search-motion-${videos[index].id}'),
                     index: index,
                     offsetY: 12,
                     duration: AppMotion.medium,
-                    child: _DesktopSearchCard(
-                      video: videos[index],
-                      onTap: () => _openConfig(videos[index]),
-                      onDownloadBest: () => _downloadBest(videos[index]),
-                    ),
+                    child: card,
                   );
                 },
                 childCount: videos.length,

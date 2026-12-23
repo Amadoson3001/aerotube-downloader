@@ -576,38 +576,47 @@ class YtdlpServiceAndroid implements YtdlpToolService {
     bool sponsorBlock = false,
     String? archivePath,
     int? concurrentFragments,
+    String? mergeOutputFormat,
     Function(double progress, String line, int eta)? onProgress,
   }) async {
     try {
-      // Build format string.
-      //
-      // Plan 2.4: progressive auto-select for ≤720p (single stream, no
-      // merge). Dual-stream only for explicit 1080p+ quality. The default
-      // without an explicit target is progressive `best[ext=mp4]/best` —
-      // half the work of the old bestvideo+bestaudio default.
+      String adaptiveFallback(int? height) {
+        if (height != null && height <= 1080) {
+          return 'bestvideo[height<=$height][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[height<=$height][protocol^=http]+bestaudio[protocol^=http]/best[height<=$height][ext=mp4]/best[height<=$height]/best';
+        }
+        if (height != null) {
+          return 'bestvideo[height<=$height][vcodec^=vp9][protocol^=http]+bestaudio[ext=webm][protocol^=http]/bestvideo[height<=$height][protocol^=http]+bestaudio[protocol^=http]/best[height<=$height]/best';
+        }
+        return 'bestvideo[height<=1080][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[protocol^=http]+bestaudio[protocol^=http]/best[ext=mp4]/best';
+      }
+
+      // Build format string with adaptive non-HLS fallback (avoids 360p cap).
       final String format;
       if (audioOnly) {
-        format = audioFormatId ?? 'bestaudio';
+        format = audioFormatId != null
+            ? '$audioFormatId/bestaudio[ext=m4a][protocol^=http]/bestaudio'
+            : 'bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio';
       } else if (formatId != null && audioFormatId != null) {
-        format = '$formatId+$audioFormatId';
+        format = '$formatId+$audioFormatId/${adaptiveFallback(targetHeight)}';
       } else if (formatId != null) {
-        format = formatId;
-      } else if (targetHeight != null && targetHeight <= 720) {
-        format =
-            'best[height<=$targetHeight][ext=mp4]/best[height<=$targetHeight]/best[ext=mp4]/best';
-      } else if (targetHeight != null) {
-        format =
-            'bestvideo[height<=$targetHeight][ext=mp4]+bestaudio[ext=m4a]/best[height<=$targetHeight]/best';
+        format = formatId.contains('+')
+            ? '$formatId/${adaptiveFallback(targetHeight)}'
+            : '$formatId/best[ext=mp4]/best';
       } else {
-        format = 'best[ext=mp4]/best';
+        format = adaptiveFallback(targetHeight);
       }
+
+      final effectiveMergeContainer = mergeOutputFormat ??
+          (!audioOnly && targetHeight != null && targetHeight > 1080
+              ? 'mkv'
+              : null);
 
       // Generate process ID for tracking
       final processIdToUse =
           processId ?? 'download_${DateTime.now().millisecondsSinceEpoch}';
 
       _logger.info(
-        'Enqueueing download: $url -> $outputPath (format=$format)',
+        'Enqueueing download: $url -> $outputPath (format=$format, container=$effectiveMergeContainer)',
         component: 'YtdlpServiceAndroid',
       );
 
@@ -628,6 +637,7 @@ class YtdlpServiceAndroid implements YtdlpToolService {
         targetHeight: targetHeight,
         audioQuality: audioQuality,
         concurrentFragments: concurrentFragments ?? defaultConcurrentFragments,
+        mergeOutputFormat: effectiveMergeContainer,
       );
 
       if (result['success'] != true) {

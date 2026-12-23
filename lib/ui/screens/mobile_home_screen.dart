@@ -173,7 +173,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen> {
       (p) => p.loadingStatus,
     );
 
-    final recentDownloads = PlatformUtils.isAndroid
+    final recentDownloads = PlatformUtils.isMobile
         ? context.select<MobileDownloadProvider, List<DownloadItem>>(
             (p) => p.completedDownloads,
           )

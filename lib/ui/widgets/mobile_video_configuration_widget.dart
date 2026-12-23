@@ -50,23 +50,33 @@ class _MobileVideoConfigurationWidgetState
 
   @override
   Widget build(BuildContext context) {
-    final videoProvider = context.watch<VideoProvider>();
+    final viewState = context.select<
+        VideoProvider,
+        ({bool isLoading, bool hasError, bool hasVideo, String? videoId})>(
+      (p) => (
+        isLoading: p.isLoading,
+        hasError: p.hasError,
+        hasVideo: p.hasVideo,
+        videoId: p.videoInfo?.id,
+      ),
+    );
+    final videoProvider = context.read<VideoProvider>();
     final aero = context.aero;
 
     final Widget content;
-    if (videoProvider.isLoading) {
+    if (viewState.isLoading) {
       content = KeyedSubtree(
         key: const ValueKey('mvcfg-loading'),
         child: _buildLoadingState(context, aero, videoProvider),
       );
-    } else if (videoProvider.hasError) {
+    } else if (viewState.hasError) {
       content = KeyedSubtree(
         key: const ValueKey('mvcfg-error'),
         child: _buildErrorState(context, aero, videoProvider),
       );
     } else {
       final video = videoProvider.videoInfo;
-      if (video == null || !videoProvider.hasVideo) {
+      if (video == null || !viewState.hasVideo) {
         return const SizedBox.shrink();
       }
 
@@ -76,46 +86,52 @@ class _MobileVideoConfigurationWidgetState
         body: Stack(
           children: [
             CustomScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
-                // 1. Collapsing 16:9 Header with scrim overlay
-                _buildCollapsingHeader(context, aero, videoProvider, video),
+                // 1. Collapsing 16:9 Header (isolated from chip selection rebuilds)
+                _MobileVideoHeader(
+                  video: video,
+                  onClear: widget.onClear,
+                ),
 
-                // 2. Configuration Body
+                // 2. Configuration Body (only this subtree watches format changes)
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(
                       AeroSpace.xl,
                       AeroSpace.lg,
                       AeroSpace.xl,
-                      140, // Bottom padding so sticky bar never clips content
+                      160, // Extra breathing room above sticky bottom bar
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        DownloadModeControls(
-                          isAudio: videoProvider.audioOnly,
-                          onChanged: videoProvider.setAudioOnly,
-                          qualityOptions: videoProvider.audioOnly
-                              ? AudioQualityConfigurationSection(
-                                  provider: videoProvider,
-                                  horizontalScrollTiers: true,
-                                )
-                              : _buildVideoQualitySection(
-                                  context,
-                                  aero,
-                                  videoProvider,
-                                ),
-                        ),
-                        const SizedBox(height: AeroSpace.xl),
+                    child: Consumer<VideoProvider>(
+                      builder: (context, provider, _) => Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          DownloadModeControls(
+                            isAudio: provider.audioOnly,
+                            onChanged: provider.setAudioOnly,
+                            qualityOptions: provider.audioOnly
+                                ? AudioQualityConfigurationSection(
+                                    provider: provider,
+                                    horizontalScrollTiers: true,
+                                  )
+                                : _buildVideoQualitySection(
+                                    context,
+                                    aero,
+                                    provider,
+                                  ),
+                          ),
+                          const SizedBox(height: AeroSpace.xl),
 
-                        // Collapsible "More options" accordion
-                        _buildOptionsAccordion(
-                          context,
-                          aero,
-                          videoProvider,
-                          video,
-                        ),
-                      ],
+                          // Collapsible "More options" accordion
+                          _buildOptionsAccordion(
+                            context,
+                            aero,
+                            provider,
+                            video,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -127,7 +143,9 @@ class _MobileVideoConfigurationWidgetState
               left: 0,
               right: 0,
               bottom: 0,
-              child: _buildStickyBottomBar(context, aero, videoProvider, video),
+              child: RepaintBoundary(
+                child: _buildStickyBottomBar(context, aero, video),
+              ),
             ),
           ],
         ),
@@ -142,177 +160,6 @@ class _MobileVideoConfigurationWidgetState
       switchOutCurve: AppMotion.accelerate,
       layoutBuilder: aeroFillSwitcherLayout,
       child: content,
-    );
-  }
-
-  // ==========================================
-  // 1. Collapsing 16:9 Header
-  // ==========================================
-
-  Widget _buildCollapsingHeader(
-    BuildContext context,
-    AeroColors aero,
-    VideoProvider provider,
-    VideoInfo video,
-  ) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final headerHeight = (screenWidth * 9 / 16).clamp(
-      120.0,
-      (MediaQuery.sizeOf(context).height * .42).clamp(120.0, 420.0),
-    );
-
-    return SliverAppBar(
-      pinned: true,
-      stretch: true,
-      expandedHeight: headerHeight,
-      backgroundColor: aero.surface1,
-      elevation: 0,
-      leading: Center(
-        child: Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            color: aero.surface1.withValues(alpha: 0.75),
-            shape: BoxShape.circle,
-            border: Border.all(color: aero.outline, width: 1.0),
-          ),
-          child: IconButton(
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-            icon: const Icon(Symbols.arrow_back_rounded, size: 20),
-            color: aero.onSurface,
-            tooltip: 'Back',
-            onPressed: () {
-              if (widget.onClear != null) {
-                widget.onClear!();
-              } else {
-                Navigator.pop(context);
-              }
-            },
-          ),
-        ),
-      ),
-      actions: [
-        Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: Container(
-            decoration: BoxDecoration(
-              color: aero.surface1.withValues(alpha: 0.75),
-              shape: BoxShape.circle,
-              border: Border.all(color: aero.outline, width: 1.0),
-            ),
-            child: IconButton(
-              icon: const Icon(Symbols.home_rounded, size: 20),
-              color: aero.onSurface,
-              tooltip: 'Home',
-              onPressed: () {
-                final nav = context.read<NavigationProvider>();
-                if (provider.isLoading) {
-                  provider.cancelFetch();
-                }
-                Navigator.of(context).popUntil((route) => route.isFirst);
-                nav.switchToHome();
-              },
-            ),
-          ),
-        ),
-      ],
-      flexibleSpace: FlexibleSpaceBar(
-        background: Stack(
-          fit: StackFit.expand,
-          children: [
-            // Thumbnail Tile
-            ThumbnailTile(
-              imageUrl: video.thumbnailUrl,
-              borderRadius: BorderRadius.zero,
-              fit: BoxFit.cover,
-            ),
-
-            // Bottom Gradient Scrim
-            Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black.withValues(alpha: 0.2),
-                      Colors.black.withValues(alpha: 0.0),
-                      Colors.black.withValues(alpha: 0.85),
-                    ],
-                    stops: const [0.0, 0.4, 1.0],
-                  ),
-                ),
-              ),
-            ),
-
-            // Metadata overlay at bottom of header
-            Positioned(
-              left: AeroSpace.lg,
-              right: AeroSpace.lg,
-              bottom: AeroSpace.md,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              video.title,
-                              style: AeroText.titleSm.copyWith(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w700,
-                              ),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              '${video.channel} · ${video.formattedViewCount} views',
-                              style: AeroText.caption.copyWith(
-                                color: Colors.white.withValues(alpha: 0.8),
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: AeroSpace.sm),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.75),
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.2),
-                            width: 1.0,
-                          ),
-                        ),
-                        child: Text(
-                          video.formattedDuration,
-                          style: AeroText.caption.withTabularFigures().copyWith(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 
@@ -385,6 +232,19 @@ class _MobileVideoConfigurationWidgetState
     final skipSponsors = context.select<PlatformSettingsProvider, bool>(
       (s) => s.sponsorBlockEnabled,
     );
+    final embedThumb = context.select<PlatformSettingsProvider, bool>(
+      (s) => s.embedThumbnail,
+    );
+    final resolvedContainer = provider.audioOnly
+        ? (provider.selectedAudioMergeStream?.extension ?? 'AUDIO')
+            .toUpperCase()
+        : (provider.resolvedMergeContainer(
+                  embedThumbnail: embedThumb,
+                  embedSubtitles: provider.embedSubtitles,
+                ) ??
+                provider.selectedVideoFormat?.extension ??
+                'mp4')
+            .toUpperCase();
 
     return AeroCard(
       borderRadius: AeroRadius.mdBorderRadius,
@@ -450,16 +310,9 @@ class _MobileVideoConfigurationWidgetState
                         title: 'Container',
                         subtitle: provider.audioOnly
                             ? 'Audio stream default'
-                            : (provider.selectedVideoFormat?.extension ?? 'mp4')
-                                  .toUpperCase(),
+                            : 'Auto-matched for decoder compatibility',
                         trailing: Text(
-                          provider.audioOnly
-                              ? (provider.selectedAudioMergeStream?.extension ??
-                                        'AUDIO')
-                                    .toUpperCase()
-                              : (provider.selectedVideoFormat?.extension ??
-                                        'MP4')
-                                    .toUpperCase(),
+                          resolvedContainer,
                           style: AeroText.caption.copyWith(
                             color: aero.primary,
                             fontWeight: FontWeight.w700,
@@ -502,18 +355,12 @@ class _MobileVideoConfigurationWidgetState
   Widget _buildStickyBottomBar(
     BuildContext context,
     AeroColors aero,
-    VideoProvider provider,
     VideoInfo video,
   ) {
     final settingsProvider = context.read<PlatformSettingsProvider>();
     final outputPath = context.select<PlatformSettingsProvider, String>(
       (s) => s.settings.outputPath ?? '',
     );
-
-    final estSize = provider.totalEstimatedDownloadSize;
-    final String sizeLabel = estSize > 0
-        ? ' · ${(estSize / 1024 / 1024).toStringAsFixed(1)} MB'
-        : '';
 
     final videoId = video.id;
     final videoUrl = video.url;
@@ -589,24 +436,32 @@ class _MobileVideoConfigurationWidgetState
               ),
               const SizedBox(height: AeroSpace.sm),
 
-              // Full-Width Primary Download Button
-              AeroButton(
-                variant: AeroButtonVariant.primary,
-                expand: true,
-                isLoading: isPreparing,
-                icon: const Icon(Symbols.download_rounded, size: 18),
-                text: isPreparing
-                    ? (status == DownloadStatus.queued
-                          ? 'Queued...'
-                          : 'Preparing...')
-                    : isDownloading
-                    ? (status == DownloadStatus.merging
-                          ? 'Merging · ${(progress * 100).toInt()}%'
-                          : 'Downloading · ${(progress * 100).toInt()}%')
-                    : 'Download$sizeLabel',
-                onPressed: (isDownloading || isPreparing)
-                    ? null
-                    : () => widget.onDownload(),
+              // Full-Width Primary Download Button (selects only size label)
+              Selector<VideoProvider, int>(
+                selector: (_, p) => p.totalEstimatedDownloadSize,
+                builder: (context, estSize, _) {
+                  final String sizeLabel = estSize > 0
+                      ? ' · ${(estSize / 1024 / 1024).toStringAsFixed(1)} MB'
+                      : '';
+                  return AeroButton(
+                    variant: AeroButtonVariant.primary,
+                    expand: true,
+                    isLoading: isPreparing,
+                    icon: const Icon(Symbols.download_rounded, size: 18),
+                    text: isPreparing
+                        ? (status == DownloadStatus.queued
+                              ? 'Queued...'
+                              : 'Preparing...')
+                        : isDownloading
+                        ? (status == DownloadStatus.merging
+                              ? 'Merging · ${(progress * 100).toInt()}%'
+                              : 'Downloading · ${(progress * 100).toInt()}%')
+                        : 'Download$sizeLabel',
+                    onPressed: (isDownloading || isPreparing)
+                        ? null
+                        : () => widget.onDownload(),
+                  );
+                },
               ),
             ],
           ),
@@ -703,6 +558,171 @@ class _MobileVideoConfigurationWidgetState
               Navigator.pop(context);
             }
           },
+        ),
+      ),
+    );
+  }
+}
+
+/// Isolated collapsing 16:9 header so format/codec chip taps never rebuild it.
+class _MobileVideoHeader extends StatelessWidget {
+  final VideoInfo video;
+  final VoidCallback? onClear;
+
+  const _MobileVideoHeader({required this.video, this.onClear});
+
+  @override
+  Widget build(BuildContext context) {
+    final aero = context.aero;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final headerHeight = (screenWidth * 9 / 16).clamp(
+      120.0,
+      (MediaQuery.sizeOf(context).height * .42).clamp(120.0, 420.0),
+    );
+
+    return SliverAppBar(
+      pinned: true,
+      stretch: true,
+      expandedHeight: headerHeight,
+      backgroundColor: aero.surface1,
+      elevation: 0,
+      leading: Center(
+        child: Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: aero.surface1.withValues(alpha: 0.75),
+            shape: BoxShape.circle,
+            border: Border.all(color: aero.outline, width: 1.0),
+          ),
+          child: IconButton(
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+            icon: const Icon(Symbols.arrow_back_rounded, size: 20),
+            color: aero.onSurface,
+            tooltip: 'Back',
+            onPressed: () {
+              if (onClear != null) {
+                onClear!();
+              } else {
+                Navigator.pop(context);
+              }
+            },
+          ),
+        ),
+      ),
+      actions: [
+        Padding(
+          padding: const EdgeInsets.all(8.0),
+          child: Container(
+            decoration: BoxDecoration(
+              color: aero.surface1.withValues(alpha: 0.75),
+              shape: BoxShape.circle,
+              border: Border.all(color: aero.outline, width: 1.0),
+            ),
+            child: IconButton(
+              icon: const Icon(Symbols.home_rounded, size: 20),
+              color: aero.onSurface,
+              tooltip: 'Home',
+              onPressed: () {
+                final provider = context.read<VideoProvider>();
+                final nav = context.read<NavigationProvider>();
+                if (provider.isLoading) {
+                  provider.cancelFetch();
+                }
+                Navigator.of(context).popUntil((route) => route.isFirst);
+                nav.switchToHome();
+              },
+            ),
+          ),
+        ),
+      ],
+      flexibleSpace: FlexibleSpaceBar(
+        background: RepaintBoundary(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              ThumbnailTile(
+                imageUrl: video.thumbnailUrl,
+                borderRadius: BorderRadius.zero,
+                fit: BoxFit.cover,
+              ),
+              Positioned.fill(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: 0.2),
+                        Colors.black.withValues(alpha: 0.0),
+                        Colors.black.withValues(alpha: 0.85),
+                      ],
+                      stops: const [0.0, 0.4, 1.0],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: AeroSpace.lg,
+                right: AeroSpace.lg,
+                bottom: AeroSpace.md,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            video.title,
+                            style: AeroText.titleSm.copyWith(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700,
+                            ),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${video.channel} · ${video.formattedViewCount}',
+                            style: AeroText.caption.copyWith(
+                              color: Colors.white.withValues(alpha: 0.8),
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: AeroSpace.sm),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.75),
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.2),
+                          width: 1.0,
+                        ),
+                      ),
+                      child: Text(
+                        video.formattedDuration,
+                        style: AeroText.caption.withTabularFigures().copyWith(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

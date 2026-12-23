@@ -52,6 +52,7 @@ class VideoProvider extends ChangeNotifier {
   // We keep track of the specific audio format we want to merge with
   FormatInfo? _selectedAudioMergeStream;
   String? _bestAudioFormatId; // Kept for reference to "default" best
+  bool _userPickedAudioTrack = false;
 
   AudioQuality _selectedAudioQuality = AudioQuality.high;
   bool _subtitlesEnabled = false;
@@ -145,6 +146,20 @@ class VideoProvider extends ChangeNotifier {
 
   FormatInfo? get selectedAudioMergeStream => _selectedAudioMergeStream;
 
+  /// Resolves the decoder-safe merge container for the active video+audio pair.
+  String? resolvedMergeContainer({
+    bool embedThumbnail = true,
+    bool embedSubtitles = false,
+  }) {
+    if (_audioOnly) return null;
+    return FormatInfo.resolveMergeContainer(
+      selectedVideoFormat,
+      _selectedAudioMergeStream,
+      embedThumbnail: embedThumbnail,
+      embedSubtitles: embedSubtitles || _embedSubtitles,
+    );
+  }
+
   int get totalEstimatedDownloadSize {
     final dur = _videoInfo?.duration;
     if (_audioOnly) {
@@ -176,15 +191,19 @@ class VideoProvider extends ChangeNotifier {
     return size;
   }
 
-  /// Total merged size for a specific video format (video + best audio if video-only).
+  FormatInfo? _pairedAudioFor(FormatInfo format) {
+    if (_userPickedAudioTrack && _selectedAudioMergeStream != null) {
+      return _selectedAudioMergeStream;
+    }
+    return _videoInfo?.bestAudioForVideo(format) ?? _selectedAudioMergeStream;
+  }
+
+  /// Total merged size for a specific video format (video + paired audio if video-only).
   int estimatedTotalSizeForFormat(FormatInfo format) {
     final dur = _videoInfo?.duration;
     final videoSize = format.estimatedFilesize(dur) ?? 0;
     if (format.hasAudio) return videoSize;
-    final audioSize =
-        _selectedAudioMergeStream?.estimatedFilesize(dur) ??
-        _videoInfo?.audioOnlyFormats.firstOrNull?.estimatedFilesize(dur) ??
-        0;
+    final audioSize = _pairedAudioFor(format)?.estimatedFilesize(dur) ?? 0;
     return videoSize + audioSize;
   }
 
@@ -192,10 +211,9 @@ class VideoProvider extends ChangeNotifier {
     final dur = _videoInfo?.duration;
     final total = estimatedTotalSizeForFormat(format);
     if (total == 0) return format.formattedEstimatedFilesize(dur);
+    final pairedAudio = format.hasAudio ? null : _pairedAudioFor(format);
     final isEst =
-        format.isEstimated(dur) ||
-        (_selectedAudioMergeStream?.isEstimated(dur) ?? false) ||
-        (_videoInfo?.audioOnlyFormats.firstOrNull?.isEstimated(dur) ?? false);
+        format.isEstimated(dur) || (pairedAudio?.isEstimated(dur) ?? false);
     final str = total < 1024
         ? '$total B'
         : total < 1024 * 1024
@@ -354,6 +372,7 @@ class VideoProvider extends ChangeNotifier {
     _currentUrl = url;
     _availableResolutions = []; // Clear previous
     _selectedVideoFormatOverride = null;
+    _userPickedAudioTrack = false;
     _subtitlesEnabled = false;
     _embedSubtitles = false;
     _selectedSubtitles.clear();
@@ -589,10 +608,10 @@ class VideoProvider extends ChangeNotifier {
           );
         }
       }
-      // Reset audio state to avoid stale selection from cache — single lookup
+      // Reset audio state to avoid stale selection from cache — pair with video.
       final video = _videoInfo!;
-      final cachedAudio = video.audioOnlyFormats;
-      final bestAudio = cachedAudio.isNotEmpty ? cachedAudio.first : null;
+      _userPickedAudioTrack = false;
+      final bestAudio = video.bestAudioForVideo(selectedVideoFormat);
       _bestAudioFormatId = bestAudio?.formatId;
       _selectedAudioMergeStream = bestAudio;
       return;
@@ -600,17 +619,9 @@ class VideoProvider extends ChangeNotifier {
 
     final video = _videoInfo!;
     final dur = video.duration;
+    _userPickedAudioTrack = false;
 
-    // 1. Find Best Audio Stream — single lookup of cached getter
-    final audioOnly = video.audioOnlyFormats;
-    final bestAudio = audioOnly.isNotEmpty ? audioOnly.first : null;
-
-    _bestAudioFormatId = bestAudio?.formatId;
-    _selectedAudioMergeStream = bestAudio; // Default to best audio
-    final int audioSize = bestAudio?.estimatedFilesize(dur) ?? 0;
-    final bool audioIsEstimated = bestAudio?.isEstimated(dur) ?? false;
-
-    // 2. Group Video Streams by Resolution — single lookup per list
+    // 1. Group Video Streams by Resolution — single lookup per list
     final Map<int, List<FormatInfo>> formatsByRes = {};
     // Keep progressive and separate streams together. A progressive format
     // can offer a resolution or container absent from the separate streams.
@@ -619,39 +630,66 @@ class VideoProvider extends ChangeNotifier {
       formatsByRes.putIfAbsent(f.height!, () => []).add(f);
     }
 
-    // 3. Create Resolution Options
+    // 2. Create Resolution Options
     final List<ResolutionOption> options = [];
 
-    formatsByRes.forEach((height, formats) {
-      // Precompute sort keys once per format (avoids O(N log N) repeated heuristic/codec calculations).
-      if (formats.length > 1) {
-        final sizeKey = <FormatInfo, int>{};
-        final kbpsKey = <FormatInfo, double>{};
-        for (final f in formats) {
-          sizeKey[f] = f.estimatedFilesize(dur) ?? 0;
-          kbpsKey[f] = f.effectiveBitrateKbps ?? 0;
+    formatsByRes.forEach((height, rawFormats) {
+      // Filter out HLS (m3u8) formats whenever direct HTTP streams exist.
+      final hasDirectHttp = rawFormats.any((f) => !f.isHls);
+      final filtered = hasDirectHttp
+          ? rawFormats.where((f) => !f.isHls).toList()
+          : List<FormatInfo>.from(rawFormats);
+
+      // Deduplicate identical UI variants (e.g. HLS/DASH twins with same label).
+      final bestByVariant = <String, FormatInfo>{};
+      final sizeKey = <FormatInfo, int>{};
+      final kbpsKey = <FormatInfo, double>{};
+      for (final f in filtered) {
+        sizeKey[f] = f.estimatedFilesize(dur) ?? 0;
+        kbpsKey[f] = f.effectiveBitrateKbps ?? 0;
+        final variantKey =
+            '${(f.extension ?? 'mp4').toLowerCase()}|${f.codecName}|${f.isHdr}|${f.is60fps ? (f.fps?.round() ?? 60) : 30}';
+        final existing = bestByVariant[variantKey];
+        if (existing == null ||
+            _isBetterVideoVariant(f, existing, sizeKey, kbpsKey)) {
+          bestByVariant[variantKey] = f;
         }
+      }
+      final formats = bestByVariant.values.toList();
+
+      // Sort variants for universal hardware decoding & reliability:
+      // Direct HTTP > codec rank (H.264 default <=1080p, VP9 >1080p) > SDR >
+      // exact filesize > higher fps > higher bitrate.
+      if (formats.length > 1) {
         formats.sort((a, b) {
-          final aSize = sizeKey[a]!;
-          final bSize = sizeKey[b]!;
-          if (aSize != bSize) return bSize.compareTo(aSize);
+          if (a.isHls != b.isHls) return a.isHls ? 1 : -1;
+          final codecCmp =
+              _codecPriority(b, height).compareTo(_codecPriority(a, height));
+          if (codecCmp != 0) return codecCmp;
+          if (a.isHdr != b.isHdr) return a.isHdr ? 1 : -1;
+          final aExact = a.filesize != null;
+          final bExact = b.filesize != null;
+          if (aExact != bExact) return aExact ? -1 : 1;
+          final fpsCmp = (b.fps ?? 0).compareTo(a.fps ?? 0);
+          if (fpsCmp != 0) return fpsCmp;
           final aKbps = kbpsKey[a]!;
           final bKbps = kbpsKey[b]!;
           if (aKbps != bKbps) return bKbps.compareTo(aKbps);
-          return (b.height ?? 0).compareTo(a.height ?? 0);
+          return sizeKey[b]!.compareTo(sizeKey[a]!);
         });
       }
 
       final bestFormat = formats.first;
+      final pairedAudio = video.bestAudioForVideo(bestFormat);
 
-      int estimatedSize = bestFormat.estimatedFilesize(dur) ?? 0;
+      int estimatedSize = sizeKey[bestFormat] ?? bestFormat.estimatedFilesize(dur) ?? 0;
       bool isEstimate = bestFormat.isEstimated(dur);
       bool isMerged = bestFormat.hasAudio && bestFormat.hasVideo;
 
       // Add audio size if we are going to merge (and it's not already merged)
-      if (!isMerged && bestAudio != null) {
-        estimatedSize += audioSize;
-        if (audioIsEstimated) isEstimate = true;
+      if (!isMerged && pairedAudio != null) {
+        estimatedSize += pairedAudio.estimatedFilesize(dur) ?? 0;
+        if (pairedAudio.isEstimated(dur)) isEstimate = true;
       }
       // If still 0 (e.g. live or missing duration), keep as estimated so UI shows ~ rather than Unknown
       if (estimatedSize == 0 &&
@@ -667,7 +705,7 @@ class VideoProvider extends ChangeNotifier {
           totalSize: estimatedSize,
           isApproximateSize: isEstimate,
           formatInfo: bestFormat,
-          formats: formats, // Store all variants
+          formats: formats, // Store deduplicated variants
           isMerged: isMerged,
         ),
       );
@@ -705,11 +743,51 @@ class VideoProvider extends ChangeNotifier {
       }
       _selectedVideoFormatOverride = null; // Reset specific override
     }
+
+    // 3. Auto-pair container-compatible audio stream with the selected video.
+    final bestAudio = _audioOnly
+        ? (video.getBestAudioForQuality(_selectedAudioQuality) ??
+            video.audioOnlyFormats.firstOrNull)
+        : video.bestAudioForVideo(selectedVideoFormat);
+    _bestAudioFormatId = bestAudio?.formatId;
+    _selectedAudioMergeStream = bestAudio;
+
     // Background: probe HEAD for first videos' real sizes to correct heuristic estimate
-    // Fire-and-forget, throttled to 8 formats to avoid hammering
+    // Fire-and-forget, throttled to 4 formats to avoid hammering
     if (probeSizes) {
       unawaited(_probeHeadSizes());
     }
+  }
+
+  static bool _isBetterVideoVariant(
+    FormatInfo candidate,
+    FormatInfo existing,
+    Map<FormatInfo, int> sizeKey,
+    Map<FormatInfo, double> kbpsKey,
+  ) {
+    if (candidate.isHls != existing.isHls) return !candidate.isHls;
+    final cExact = candidate.filesize != null;
+    final eExact = existing.filesize != null;
+    if (cExact != eExact) return cExact;
+    final cKbps = kbpsKey[candidate] ?? 0;
+    final eKbps = kbpsKey[existing] ?? 0;
+    if (cKbps != eKbps) return cKbps > eKbps;
+    return (sizeKey[candidate] ?? 0) > (sizeKey[existing] ?? 0);
+  }
+
+  static int _codecPriority(FormatInfo f, int height) {
+    if (height <= 1080) {
+      if (f.isH264) return 4;
+      if (f.isH265) return 3;
+      if (f.isVp9) return 2;
+      if (f.isAv1) return 1;
+      return 0;
+    }
+    if (f.isVp9) return 4;
+    if (f.isH265) return 3;
+    if (f.isH264) return 2;
+    if (f.isAv1) return 1;
+    return 0;
   }
 
   Future<void> _probeHeadSizes() async {
@@ -721,6 +799,7 @@ class VideoProvider extends ChangeNotifier {
 
     final bestAudio = _selectedAudioMergeStream;
     final shouldProbeAudio = bestAudio != null &&
+        !bestAudio.isHls &&
         bestAudio.filesize == null &&
         bestAudio.filesizeApprox == null &&
         bestAudio.url != null &&
@@ -729,6 +808,7 @@ class VideoProvider extends ChangeNotifier {
 
     for (final res in _availableResolutions) {
       for (final f in res.formats) {
+        if (f.isHls) continue;
         if (f.filesize != null || f.filesizeApprox != null) continue;
         if (f.url == null || f.url!.isEmpty || !f.url!.startsWith('http')) {
           continue;
@@ -757,7 +837,10 @@ class VideoProvider extends ChangeNotifier {
         final req = await _sharedProbeClient
             .openUrl('HEAD', uri)
             .timeout(const Duration(seconds: 3));
-        req.headers.set('User-Agent', 'AeroTube/1.0');
+        req.headers.set(
+          'User-Agent',
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        );
         final resp = await req.close().timeout(const Duration(seconds: 3));
         final lenStr =
             resp.headers.value(HttpHeaders.contentLengthHeader) ??
@@ -791,24 +874,29 @@ class VideoProvider extends ChangeNotifier {
       final prevHeight = _selectedResolution?.height;
       final prevAudioId = _selectedAudioMergeStream?.formatId;
       final prevOverrideId = _selectedVideoFormatOverride?.formatId;
+      final prevUserPickedAudio = _userPickedAudioTrack;
       _cachedResolutions = null;
       _processFormats(probeSizes: false);
       _audioOnly = prevAudioOnly;
+      _userPickedAudioTrack = prevUserPickedAudio;
       if (prevHeight != null) {
         _selectedResolution = _availableResolutions.firstWhere(
           (r) => r.height == prevHeight,
           orElse: () => _selectedResolution ?? _availableResolutions.first,
         );
       }
-      if (prevAudioId != null) {
-        _selectedAudioMergeStream = _videoInfo?.audioOnlyFormats
-            .where((f) => f.formatId == prevAudioId)
-            .firstOrNull;
-      }
       if (prevOverrideId != null) {
         _selectedVideoFormatOverride = _videoInfo?.formats
             .where((f) => f.formatId == prevOverrideId)
             .firstOrNull;
+      }
+      if (prevAudioId != null && prevUserPickedAudio) {
+        _selectedAudioMergeStream = _videoInfo?.audioOnlyFormats
+            .where((f) => f.formatId == prevAudioId)
+            .firstOrNull;
+      } else if (!prevAudioOnly && _videoInfo != null) {
+        _selectedAudioMergeStream =
+            _videoInfo!.bestAudioForVideo(selectedVideoFormat);
       }
       notifyListeners();
     }
@@ -985,6 +1073,7 @@ class VideoProvider extends ChangeNotifier {
     _selectedVideoFormatOverride = null;
     _selectedAudioMergeStream = null;
     _bestAudioFormatId = null;
+    _userPickedAudioTrack = false;
     _cachedResolutions = null;
     _cachedVideoId = null;
     notifyListeners();
@@ -1035,12 +1124,19 @@ class VideoProvider extends ChangeNotifier {
     _selectedResolution = resolution;
     _selectedVideoFormatOverride =
         null; // Reset specific override when changing resolution
+    if (!_userPickedAudioTrack && !_audioOnly && _videoInfo != null) {
+      _selectedAudioMergeStream =
+          _videoInfo!.bestAudioForVideo(selectedVideoFormat);
+    }
     notifyListeners();
   }
 
   void setSelectedVideoFormat(FormatInfo format) {
     if (identical(_selectedVideoFormatOverride, format)) return;
     _selectedVideoFormatOverride = format;
+    if (!_userPickedAudioTrack && !_audioOnly && _videoInfo != null) {
+      _selectedAudioMergeStream = _videoInfo!.bestAudioForVideo(format);
+    }
     notifyListeners();
   }
 
@@ -1055,6 +1151,7 @@ class VideoProvider extends ChangeNotifier {
 
   void setSelectedAudioMergeStream(FormatInfo format) {
     if (identical(_selectedAudioMergeStream, format)) return;
+    _userPickedAudioTrack = true;
     _selectedAudioMergeStream = format;
     if (format.hasAudio && !format.hasVideo) {
       _selectedAudioQuality = format.audioQualityTier;
@@ -1066,6 +1163,7 @@ class VideoProvider extends ChangeNotifier {
     if (_selectedAudioQuality == quality && _selectedAudioMergeStream != null) {
       return;
     }
+    _userPickedAudioTrack = true;
     _selectedAudioQuality = quality;
     if (_videoInfo != null) {
       final bestForQuality = _videoInfo!.getBestAudioForQuality(quality);

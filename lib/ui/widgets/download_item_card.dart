@@ -617,7 +617,7 @@ class _DownloadItemCardState extends State<DownloadItemCard>
         horizontal: AeroSpace.md,
         vertical: AeroSpace.sm + 2,
       ),
-      hoverable: true,
+      hoverable: !PlatformUtils.isMobile,
       onTap: isFailed ? null : () => _handleOpenFile(context, item),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,

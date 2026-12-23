@@ -5,7 +5,6 @@ import '../../../models/download_item.dart';
 import '../../../providers/download_provider.dart';
 import '../../../providers/mobile_download_provider.dart';
 import '../../../providers/navigation_provider.dart';
-import '../../../core/motion/motion.dart';
 import '../../../core/utils/platform_utils.dart';
 import '../../../core/theme/tokens/spacing.dart';
 import '../../components/empty_state.dart';
@@ -56,29 +55,18 @@ class _ActiveRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget buildCard(DownloadItem item, Widget Function() card) {
-      return MotionReveal(
-        offsetY: 8,
-        duration: const Duration(milliseconds: 280),
-        child: card(),
-      );
-    }
-
     if (PlatformUtils.isMobile) {
       final item = context.select<MobileDownloadProvider, DownloadItem?>(
         (p) => p.activeDownloadById(id),
       );
       if (item == null) return const SizedBox.shrink();
       final provider = context.read<MobileDownloadProvider>();
-      return buildCard(
-        item,
-        () => DownloadItemCard(
-          item: item,
-          onCancel: () => provider.cancelDownload(id),
-          onPause: () => provider.pauseDownload(id),
-          onResume: () => provider.resumeDownload(id),
-          onRetry: () => provider.retryDownload(id),
-        ),
+      return DownloadItemCard(
+        item: item,
+        onCancel: () => provider.cancelDownload(id),
+        onPause: () => provider.pauseDownload(id),
+        onResume: () => provider.resumeDownload(id),
+        onRetry: () => provider.retryDownload(id),
       );
     }
     final item = context.select<DownloadProvider, DownloadItem?>(
@@ -86,15 +74,12 @@ class _ActiveRow extends StatelessWidget {
     );
     if (item == null) return const SizedBox.shrink();
     final provider = context.read<DownloadProvider>();
-    return buildCard(
-      item,
-      () => DownloadItemCard(
-        item: item,
-        onCancel: () => provider.cancelDownload(id),
-        onPause: () => provider.pauseDownload(id),
-        onResume: () => provider.resumeDownload(id),
-        onRetry: () => provider.retryDownload(id),
-      ),
+    return DownloadItemCard(
+      item: item,
+      onCancel: () => provider.cancelDownload(id),
+      onPause: () => provider.pauseDownload(id),
+      onResume: () => provider.resumeDownload(id),
+      onRetry: () => provider.retryDownload(id),
     );
   }
 }

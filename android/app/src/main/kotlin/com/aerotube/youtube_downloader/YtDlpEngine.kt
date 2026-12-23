@@ -2,6 +2,7 @@ package com.aerotube.youtube_downloader
 
 import android.content.Context
 import android.util.Log
+import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -52,6 +53,7 @@ object YtDlpEngine {
 
     private val ytdlpInitLock = Any()
     private val ffmpegInitLock = Any()
+    private val aria2cInitLock = Any()
 
     @Volatile
     private var appContext: Context? = null
@@ -64,6 +66,9 @@ object YtDlpEngine {
 
     @Volatile
     private var ffmpegReady = false
+
+    @Volatile
+    private var aria2cReady = false
 
     @Volatile
     private var cachedVersion: String? = null
@@ -88,6 +93,53 @@ object YtDlpEngine {
     fun ensureInit(context: Context) {
         ensureYoutubeDL(context)
         ensureFfmpeg(context)
+        ensureAria2c(context)
+    }
+
+    /**
+     * Initialize bundled aria2c for accelerated multi-connection HTTP(S) downloads.
+     * Degrades gracefully to false if unavailable so downloads fall back to yt-dlp HTTP.
+     */
+    fun ensureAria2c(context: Context? = appContext): Boolean {
+        if (aria2cReady) return true
+        val ctx = context?.applicationContext ?: return false
+        synchronized(aria2cInitLock) {
+            if (aria2cReady) return true
+            aria2cReady = try {
+                Aria2c.getInstance().init(ctx)
+                val present = hasAria2cPayload(ctx)
+                if (present) {
+                    Log.d(TAG, "Aria2c initialized successfully")
+                } else {
+                    Log.w(TAG, "Aria2c init succeeded but payload not found")
+                }
+                present
+            } catch (e: Throwable) {
+                Log.w(TAG, "Aria2c unavailable — falling back to yt-dlp native HTTP", e)
+                false
+            }
+            return aria2cReady
+        }
+    }
+
+    private fun hasAria2cPayload(ctx: Context): Boolean {
+        val nativeDir = ctx.applicationInfo.nativeLibraryDir?.let { File(it) }
+        if (nativeDir != null) {
+            if (File(nativeDir, "libaria2c.so").exists() ||
+                File(nativeDir, "libaria2c.zip.so").exists()
+            ) {
+                return true
+            }
+        }
+        val aria2cDir = File(ctx.noBackupFilesDir, "youtubedl-android/packages/aria2c")
+        return aria2cDir.isDirectory && aria2cDir.walkTopDown().any { it.isFile }
+    }
+
+    /** Path to bundled CA bundle used by aria2c for HTTPS verification. */
+    fun sslCertFilePath(context: Context? = appContext): String? {
+        val ctx = context?.applicationContext ?: return null
+        val cert = File(ctx.noBackupFilesDir, "youtubedl-android/packages/python/usr/etc/tls/cert.pem")
+        return cert.takeIf { it.isFile }?.absolutePath
     }
 
     /**
@@ -741,6 +793,16 @@ object YtDlpEngine {
             msg.contains("Requested format is not available")
     }
 
+    private fun isAria2cRetryable(msg: String): Boolean {
+        return msg.contains("aria2c", ignoreCase = true) ||
+            msg.contains("exited with code", ignoreCase = true) ||
+            msg.contains("403") ||
+            msg.contains("timeout", ignoreCase = true) ||
+            msg.contains("timed out", ignoreCase = true) ||
+            msg.contains("connection reset", ignoreCase = true) ||
+            msg.contains("Unable to download", ignoreCase = true)
+    }
+
     /**
      * Convert factory [BuiltRequest] into a [YoutubeDLRequest].
      * Typed pairing — no startsWith("-") heuristic (that mis-paired
@@ -849,14 +911,20 @@ object YtDlpEngine {
                     // youtubedl-android reports 0..100. DownloadService expects 0..1;
                     // passing the raw value clamps to 100% at the first percent.
                     val fraction = (progress / 100f).coerceIn(0f, 1f)
-                    DownloadService.instance?.reportProgress(processId, fraction, line)
+                    DownloadService.instance?.reportProgress(
+                        processId,
+                        fraction,
+                        YtDlpRequestFactory.formatNotificationStatus(line),
+                    )
                 }
             }
         } catch (execError: Exception) {
             val msg = execError.message ?: ""
-            if (client == PlayerClient.Default && isDownloadRetryable(msg)) {
-                Log.w(TAG, "Download client failed ($msg), retrying with web/tv/mweb")
-                executeDownload(job, processId, PlayerClient.Fallback)
+            if (client == PlayerClient.Default &&
+                (isDownloadRetryable(msg) || (job.aria2cAvailable && isAria2cRetryable(msg)))
+            ) {
+                Log.w(TAG, "Download failed ($msg), retrying with web/tv/mweb native HTTP (aria2c=false)")
+                executeDownload(job.copy(aria2cAvailable = false), processId, PlayerClient.Fallback)
             } else {
                 throw execError
             }
@@ -926,6 +994,7 @@ object YtDlpEngine {
                 "format_id", "format_note", "ext", "width", "height", "fps",
                 "vcodec", "acodec", "filesize", "filesize_approx", "tbr", "abr",
                 "vbr", "dynamic_range", "asr", "language", "url",
+                "protocol", "container", "video_ext", "audio_ext",
             )
             for (i in 0 until rawFormats.length()) {
                 val src = rawFormats.getJSONObject(i)

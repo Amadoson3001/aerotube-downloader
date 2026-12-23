@@ -128,12 +128,14 @@ class VideoCodecVariantsSection extends StatelessWidget {
             final container = (format.extension ?? 'mp4').toUpperCase();
             final label = '$container · ${format.codecName}';
             final String? badge;
-            if (format.isHdr) {
+            final fpsLabel =
+                exactFpsLabel ? '${format.fps?.round() ?? 60}fps' : '60fps';
+            if (format.isHdr && format.is60fps) {
+              badge = 'HDR · $fpsLabel';
+            } else if (format.isHdr) {
               badge = 'HDR';
             } else if (format.is60fps) {
-              badge = exactFpsLabel
-                  ? '${format.fps!.round()}fps'
-                  : '60fps';
+              badge = fpsLabel;
             } else {
               badge = null;
             }

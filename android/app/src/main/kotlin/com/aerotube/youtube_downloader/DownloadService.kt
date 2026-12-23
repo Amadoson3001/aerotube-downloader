@@ -4,12 +4,15 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.ConcurrentHashMap
@@ -54,6 +57,8 @@ class DownloadService : Service() {
     private val NOTIFICATION_ID = 1000
 
     private lateinit var notificationManager: NotificationManager
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val activeDownloads = ConcurrentHashMap<String, DownloadTask>()
     // Per-download last emitted progress (0..1) + timestamp (ms) used to
     // throttle updateNotification() to ~1 Hz or 1 percentage-point jumps.
@@ -74,6 +79,7 @@ class DownloadService : Service() {
 
     companion object {
         private const val TAG = "DownloadService"
+        private const val WAKELOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L
 
         // Live reference so MainActivity / YtDlpEngine can forward high-frequency
         // progress without spawning an Intent per tick (background-start of
@@ -155,6 +161,7 @@ class DownloadService : Service() {
         }
         activeDownloads.clear()
         lastNotify.clear()
+        releaseLocks()
 
         notificationManager.cancel(NOTIFICATION_ID)
         isForegroundStarted = false
@@ -203,7 +210,58 @@ class DownloadService : Service() {
             return
         }
         activeDownloads[downloadId] = DownloadTask(downloadId, url, outputPath, format, cookiesPath, userAgent, title)
+        acquireLocks()
         updateNotification()
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AeroTube:DownloadWakeLock")
+                    ?.apply { setReferenceCounted(false) }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to acquire WakeLock", e)
+        }
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "AeroTube:DownloadWifiLock")
+                    ?.apply { setReferenceCounted(false) }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to acquire WifiLock", e)
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to release WakeLock", e)
+        }
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to release WifiLock", e)
+        }
     }
 
     /**
@@ -349,6 +407,7 @@ class DownloadService : Service() {
             stopping = true
             mainHandler.removeCallbacks(idleStopRunnable)
         }
+        releaseLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -360,6 +419,7 @@ class DownloadService : Service() {
 
     private fun updateNotification() {
         if (activeDownloads.isEmpty()) {
+            releaseLocks()
             // Stay foreground briefly. Dart dequeues the next item after this
             // terminal event; tearing the service down immediately forces a
             // background startForegroundService, which Android 12+ rejects.
@@ -371,6 +431,7 @@ class DownloadService : Service() {
             }
             return
         }
+        acquireLocks()
         mainHandler.removeCallbacks(idleStopRunnable)
 
         val activeCount = activeDownloads.size

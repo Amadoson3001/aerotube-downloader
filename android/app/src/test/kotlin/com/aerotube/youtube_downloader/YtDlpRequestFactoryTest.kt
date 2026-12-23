@@ -113,15 +113,23 @@ class YtDlpRequestFactoryTest {
             progressive.hasOpt("--merge-output-format")
         )
 
-        // Height ladder from targetHeight is also progressive (no '+').
-        val heightLadder = YtDlpRequestFactory.downloadArgs(
-            baseJob(ffmpeg = true, format = null, targetHeight = 720)
+        // Height ladder without ffmpeg stays progressive (no '+').
+        val progressiveHeightLadder = YtDlpRequestFactory.downloadArgs(
+            baseJob(ffmpeg = false, format = null, targetHeight = 720)
         )
-        assertFalse(heightLadder.hasOpt("--merge-output-format"))
+        assertFalse(progressiveHeightLadder.hasOpt("--merge-output-format"))
         assertEquals(
             "best[height<=720][ext=mp4]/best[height<=720]/best[ext=mp4]/best",
-            heightLadder.optValue("-f")
+            progressiveHeightLadder.optValue("-f")
         )
+
+        // Height ladder with ffmpeg selects adaptive non-HLS H.264+AAC (avoids 360p cap).
+        val adaptiveHeightLadder = YtDlpRequestFactory.downloadArgs(
+            baseJob(ffmpeg = true, format = null, targetHeight = 720)
+        )
+        assertTrue(adaptiveHeightLadder.optValue("-f")!!.contains("+"))
+        assertTrue(adaptiveHeightLadder.optValue("-f")!!.contains("[protocol^=http]"))
+        assertEquals("mp4", adaptiveHeightLadder.optValue("--merge-output-format"))
     }
 
     @Test
@@ -269,30 +277,42 @@ class YtDlpRequestFactoryTest {
 
     @Test
     fun formatDefaultsToBestWhenNullOrEmpty() {
-        val nullFormat = YtDlpRequestFactory.downloadArgs(baseJob(format = null))
-        assertEquals("best", nullFormat.optValue("-f"))
+        val noFfmpegNull = YtDlpRequestFactory.downloadArgs(baseJob(ffmpeg = false, format = null))
+        assertEquals("best", noFfmpegNull.optValue("-f"))
 
-        val emptyFormat = YtDlpRequestFactory.downloadArgs(baseJob(format = ""))
-        assertEquals("best", emptyFormat.optValue("-f"))
+        val noFfmpegEmpty = YtDlpRequestFactory.downloadArgs(baseJob(ffmpeg = false, format = ""))
+        assertEquals("best", noFfmpegEmpty.optValue("-f"))
+
+        val withFfmpegNull = YtDlpRequestFactory.downloadArgs(baseJob(ffmpeg = true, format = null))
+        assertTrue(withFfmpegNull.optValue("-f")!!.contains("vcodec^=avc1"))
+        assertTrue(withFfmpegNull.optValue("-f")!!.contains("bestaudio[ext=m4a]"))
+        assertTrue(withFfmpegNull.optValue("-f")!!.contains("[protocol^=http]"))
     }
 
     @Test
     fun targetHeightAppliesProgressiveLadderOnAutoFormat() {
-        val nullFormat = YtDlpRequestFactory.downloadArgs(
-            baseJob(format = null, targetHeight = 1080)
+        val noFfmpeg = YtDlpRequestFactory.downloadArgs(
+            baseJob(ffmpeg = false, format = null, targetHeight = 1080)
         )
         assertEquals(
             "best[height<=1080][ext=mp4]/best[height<=1080]/best[ext=mp4]/best",
-            nullFormat.optValue("-f")
+            noFfmpeg.optValue("-f")
         )
 
-        val dualDefault = YtDlpRequestFactory.downloadArgs(
-            baseJob(format = "bestvideo+bestaudio/best", targetHeight = 480)
+        val withFfmpeg1080 = YtDlpRequestFactory.downloadArgs(
+            baseJob(ffmpeg = true, format = null, targetHeight = 1080)
         )
-        assertEquals(
-            "best[height<=480][ext=mp4]/best[height<=480]/best[ext=mp4]/best",
-            dualDefault.optValue("-f")
+        assertTrue(withFfmpeg1080.optValue("-f")!!.contains("height<=1080"))
+        assertTrue(withFfmpeg1080.optValue("-f")!!.contains("vcodec^=avc1"))
+        assertTrue(withFfmpeg1080.optValue("-f")!!.contains("[protocol^=http]"))
+        assertEquals("mp4", withFfmpeg1080.optValue("--merge-output-format"))
+
+        val dualDefault4k = YtDlpRequestFactory.downloadArgs(
+            baseJob(ffmpeg = true, format = "bestvideo+bestaudio/best", targetHeight = 2160)
         )
+        assertTrue(dualDefault4k.optValue("-f")!!.contains("height<=2160"))
+        assertTrue(dualDefault4k.optValue("-f")!!.contains("vcodec^=vp9"))
+        assertEquals("mkv", dualDefault4k.optValue("--merge-output-format"))
     }
 
     @Test
@@ -396,7 +416,10 @@ class YtDlpRequestFactoryTest {
                 audioQuality = "0",
             )
         )
-        assertEquals("bestaudio", req.optValue("-f"))
+        assertEquals(
+            "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio",
+            req.optValue("-f")
+        )
         assertTrue(req.hasFlag("--extract-audio"))
         assertEquals("m4a", req.optValue("--audio-format"))
         assertEquals("0", req.optValue("--audio-quality"))
@@ -406,6 +429,7 @@ class YtDlpRequestFactoryTest {
         )
         assertTrue(req.hasFlag("--embed-metadata"))
         assertTrue(req.hasFlag("--embed-thumbnail"))
+        assertEquals("jpg", req.optValue("--convert-thumbnails"))
     }
 
     @Test
@@ -438,7 +462,10 @@ class YtDlpRequestFactoryTest {
         val req = YtDlpRequestFactory.downloadArgs(
             baseJob(ffmpeg = false, audioOnly = true, format = null)
         )
-        assertEquals("bestaudio", req.optValue("-f"))
+        assertEquals(
+            "bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio",
+            req.optValue("-f")
+        )
         assertFalse(req.hasFlag("--extract-audio"))
         assertFalse(req.hasOpt("--audio-format"))
         assertFalse(req.hasOpt("--audio-quality"))
@@ -691,5 +718,88 @@ class YtDlpRequestFactoryTest {
         )
         assertEquals(pluginPath, info.optValue("--plugin-dirs"))
         assertEquals(pluginPath, download.optValue("--plugin-dirs"))
+    }
+
+    // --- aria2c, containers, faststart, backoff & status formatting ---
+
+    @Test
+    fun aria2cEmitsProtocolScopedDownloaderAndScalesConnections() {
+        val req = YtDlpRequestFactory.downloadArgs(
+            baseJob(concurrentFragments = 6).copy(
+                aria2cAvailable = true,
+                aria2cCaCertPath = "/data/cert.pem",
+            )
+        )
+        assertEquals("http,ftp:libaria2c.so", req.optValue("--downloader"))
+        val args = req.optValue("--downloader-args")!!
+        assertTrue(args.contains("-x 6 -s 6"))
+        assertTrue(args.contains("--file-allocation=none"))
+        assertTrue(args.contains("--summary-interval=1"))
+        assertTrue(args.contains("--ca-certificate=/data/cert.pem"))
+
+        val noCert = YtDlpRequestFactory.downloadArgs(
+            baseJob(concurrentFragments = 6).copy(aria2cAvailable = true, aria2cCaCertPath = null)
+        )
+        assertFalse(noCert.optValue("--downloader-args")!!.contains("--ca-certificate"))
+    }
+
+    @Test
+    fun aria2cOmittedWhenUnavailable() {
+        val req = YtDlpRequestFactory.downloadArgs(
+            baseJob().copy(aria2cAvailable = false)
+        )
+        assertFalse(req.hasOpt("--downloader"))
+        assertFalse(req.hasOpt("--downloader-args"))
+    }
+
+    @Test
+    fun mergeContainerRespectsMkvMp4FaststartAndWebmSafety() {
+        val mp4 = YtDlpRequestFactory.downloadArgs(
+            baseJob(format = "137+140").copy(mergeOutputFormat = "mp4")
+        )
+        assertEquals("mp4", mp4.optValue("--merge-output-format"))
+        assertEquals("Merger+ffmpeg_o:-movflags +faststart", mp4.optValue("--postprocessor-args"))
+
+        val mkv = YtDlpRequestFactory.downloadArgs(
+            baseJob(format = "248+251").copy(mergeOutputFormat = "mkv")
+        )
+        assertEquals("mkv", mkv.optValue("--merge-output-format"))
+        assertFalse(mkv.hasOpt("--postprocessor-args"))
+
+        val webmWithThumb = YtDlpRequestFactory.downloadArgs(
+            baseJob(format = "248+251", embedThumbnail = true).copy(mergeOutputFormat = "webm")
+        )
+        assertEquals("mkv", webmWithThumb.optValue("--merge-output-format"))
+
+        val webmClean = YtDlpRequestFactory.downloadArgs(
+            baseJob(format = "248+251", embedThumbnail = false, embedSubs = false)
+                .copy(mergeOutputFormat = "webm")
+        )
+        assertEquals("webm", webmClean.optValue("--merge-output-format"))
+    }
+
+    @Test
+    fun thumbnailEmbedConvertsToJpgAndRetriesHaveBackoff() {
+        val req = YtDlpRequestFactory.downloadArgs(baseJob(ffmpeg = true, embedThumbnail = true))
+        assertEquals("jpg", req.optValue("--convert-thumbnails"))
+        assertEquals("3", req.optValue("--extractor-retries"))
+        assertEquals("exp=1:30", req.optValue("--retry-sleep"))
+    }
+
+    @Test
+    fun formatNotificationStatusFormatsAria2cYtDlpAndMergeLines() {
+        assertEquals(
+            "Downloading · 6.2MiB/s · ETA 9s",
+            YtDlpRequestFactory.formatNotificationStatus("[#abc123 45MiB/100MiB(45%) CN:8 DL:6.2MiB ETA:9s]")
+        )
+        assertEquals(
+            "Downloading · 4.10MiB/s · ETA 00:25",
+            YtDlpRequestFactory.formatNotificationStatus("[download]  45.2% of 150.00MiB at  4.10MiB/s ETA 00:25")
+        )
+        assertEquals(
+            "Merging video & audio...",
+            YtDlpRequestFactory.formatNotificationStatus("[Merger] Merging formats into \"video.mp4\"")
+        )
+        assertEquals(null, YtDlpRequestFactory.formatNotificationStatus("random debug output"))
     }
 }

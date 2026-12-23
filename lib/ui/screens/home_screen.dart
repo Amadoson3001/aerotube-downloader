@@ -485,6 +485,10 @@ class _HomeScreenState extends State<HomeScreen> {
       sponsorBlock: settingsProvider.sponsorBlockEnabled,
       useDownloadArchive: settingsProvider.useDownloadArchive,
       estimatedFileSize: estimatedSize > 0 ? estimatedSize : null,
+      mergeOutputFormat: videoProvider.resolvedMergeContainer(
+        embedThumbnail: settingsProvider.settings.embedThumbnail,
+        embedSubtitles: videoProvider.embedSubtitles,
+      ),
     );
 
     if (!mounted) return;

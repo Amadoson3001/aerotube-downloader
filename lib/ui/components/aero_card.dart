@@ -66,17 +66,21 @@ class _AeroCardState extends State<AeroCard> {
   Widget build(BuildContext context) {
     final aero = context.aero;
     final effectiveRadius = widget.borderRadius ?? AeroRadius.lgBorderRadius;
+    final platform = Theme.of(context).platform;
+    final isTouchPlatform =
+        platform == TargetPlatform.android || platform == TargetPlatform.iOS;
+    final effectiveHoverable = widget.hoverable && !isTouchPlatform;
 
     // Background color resolution
     final Color effectiveBg;
     if (widget.selected) {
       effectiveBg = aero.primarySoft;
     } else if (widget.backgroundColor != null) {
-      effectiveBg = _isHovered && widget.hoverable
+      effectiveBg = _isHovered && effectiveHoverable
           ? Color.lerp(widget.backgroundColor, aero.surface3, 0.5)!
           : widget.backgroundColor!;
     } else {
-      effectiveBg = _isHovered && widget.hoverable
+      effectiveBg = _isHovered && effectiveHoverable
           ? aero.surface3
           : aero.surface1;
     }
@@ -91,7 +95,7 @@ class _AeroCardState extends State<AeroCard> {
       effectiveBorder = Border.all(color: widget.borderColor!, width: 1.0);
     } else {
       effectiveBorder = Border.all(
-        color: _isHovered && widget.hoverable
+        color: _isHovered && effectiveHoverable
             ? aero.outlineStrong
             : aero.outline,
         width: 1.0,
@@ -126,7 +130,7 @@ class _AeroCardState extends State<AeroCard> {
     // Only hoverable/selected cards need AnimatedContainer's controller/tween;
     // tap-only cards (e.g. mobile list items) use InkWell's own ripple on a
     // plain Container, avoiding 1 AnimationController per scrolling list card.
-    if (!widget.hoverable && !widget.selected) {
+    if (!effectiveHoverable && !widget.selected) {
       final staticCard = Container(
         width: widget.width,
         height: widget.height,
@@ -158,24 +162,24 @@ class _AeroCardState extends State<AeroCard> {
       child: content,
     );
 
-    if (!widget.hoverable && !isInteractive) {
+    if (!effectiveHoverable && !isInteractive) {
       return card;
     }
 
     card = SpringScale(
       pressed: _isPressed && isInteractive,
       pressedScale: 0.985,
-      hovered: _isHovered && widget.hoverable,
+      hovered: _isHovered && effectiveHoverable,
       hoverScale: 1.012,
       enabled: true,
       child: card,
     );
 
     return MouseRegion(
-      onEnter: widget.hoverable
+      onEnter: effectiveHoverable
           ? (_) => setState(() => _isHovered = true)
           : null,
-      onExit: widget.hoverable
+      onExit: effectiveHoverable
           ? (_) => setState(() => _isHovered = false)
           : null,
       cursor: isInteractive ? SystemMouseCursors.click : MouseCursor.defer,

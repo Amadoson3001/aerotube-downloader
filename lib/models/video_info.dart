@@ -295,24 +295,33 @@ class VideoInfo with VideoDisplayItem {
   /// Get audio-only formats sorted for selection UX:
   /// 1. Original track (no language tag) first
   /// 2. Then by language code (groups dubs together)
-  /// 3. Then by bitrate descending within each language
-  /// Exact twins (same language + codec + bitrate + ext) are dropped.
+  /// 3. Then by bitrate descending within each language (AAC preferred on tie)
+  /// HLS audio streams are omitted when direct HTTP streams exist.
+  /// Exact twins (same language + codec + bitrate + ext) are dropped,
+  /// preferring non-HLS and exact filesize entries.
   List<FormatInfo> get audioOnlyFormats {
     final cached = _audioOnlyCached;
     if (cached != null) return cached;
-    final audioFormats = formats
+    final rawAudio = formats
         .where((f) => f.hasAudio && !f.hasVideo)
         .toList();
+    final hasNonHls = rawAudio.any((f) => !f.isHls);
+    final audioFormats = hasNonHls
+        ? rawAudio.where((f) => !f.isHls).toList()
+        : rawAudio;
 
     // Drop exact twins that would render as identical rows (common on
     // multi-language YouTube videos when the UI only shows bitrate).
-    final seen = <String>{};
-    final unique = <FormatInfo>[];
+    final bestByKey = <String, FormatInfo>{};
     for (final f in audioFormats) {
       final key =
           '${f.language ?? ''}|${f.audioCodec ?? ''}|${f.audioBitrate ?? 0}|${f.extension ?? ''}';
-      if (seen.add(key)) unique.add(f);
+      final existing = bestByKey[key];
+      if (existing == null || _isBetterTwin(f, existing)) {
+        bestByKey[key] = f;
+      }
     }
+    final unique = bestByKey.values.toList();
 
     unique.sort((a, b) {
       final aOrig = !a.hasLanguageTag;
@@ -320,9 +329,57 @@ class VideoInfo with VideoDisplayItem {
       if (aOrig != bOrig) return aOrig ? -1 : 1;
       final langCmp = a.languageSortKey.compareTo(b.languageSortKey);
       if (langCmp != 0) return langCmp;
-      return (b.audioBitrate ?? 0).compareTo(a.audioBitrate ?? 0);
+      final brCmp = (b.audioBitrate ?? 0).compareTo(a.audioBitrate ?? 0);
+      if (brCmp != 0) return brCmp;
+      if (a.isAacAudio != b.isAacAudio) return a.isAacAudio ? -1 : 1;
+      final aExact = a.filesize != null;
+      final bExact = b.filesize != null;
+      if (aExact != bExact) return aExact ? -1 : 1;
+      return 0;
     });
     return _audioOnlyCached = List.unmodifiable(unique);
+  }
+
+  static bool _isBetterTwin(FormatInfo candidate, FormatInfo existing) {
+    if (candidate.isHls != existing.isHls) return !candidate.isHls;
+    final cExact = candidate.filesize != null;
+    final eExact = existing.filesize != null;
+    if (cExact != eExact) return cExact;
+    return false;
+  }
+
+  /// Picks the container-compatible default audio track for [videoFormat].
+  /// Prefers original (untagged) tracks: AAC for MP4/H.264/H.265/AV1, Opus for
+  /// VP9/WebM, avoiding decoder-breaking Opus-in-MP4 merges.
+  FormatInfo? bestAudioForVideo(FormatInfo? videoFormat) {
+    final all = audioOnlyFormats;
+    if (all.isEmpty) return null;
+    final hasOriginal = all.any((f) => !f.hasLanguageTag);
+    final pool = hasOriginal ? all.where((f) => !f.hasLanguageTag).toList() : all;
+
+    FormatInfo? pickBest(Iterable<FormatInfo> candidates) {
+      FormatInfo? best;
+      for (final f in candidates) {
+        if (best == null) {
+          best = f;
+          continue;
+        }
+        final brCmp = (f.audioBitrate ?? 0).compareTo(best.audioBitrate ?? 0);
+        if (brCmp > 0) {
+          best = f;
+        } else if (brCmp == 0 && (f.filesize != null) && (best.filesize == null)) {
+          best = f;
+        }
+      }
+      return best;
+    }
+
+    final wantsOpus =
+        videoFormat != null && (videoFormat.isVp9 || videoFormat.isWebmContainer);
+    final preferred = wantsOpus
+        ? pool.where((f) => f.isOpusAudio)
+        : pool.where((f) => f.isAacAudio);
+    return pickBest(preferred) ?? pool.first;
   }
 
   /// Get combined video+audio formats — lazy cached.
@@ -417,21 +474,39 @@ class VideoInfo with VideoDisplayItem {
       const unknownBitrate = 1 << 30;
       for (final f in formats) {
         if (hasOriginal && f.hasLanguageTag) continue;
-        if (best == null ||
-            (f.audioBitrate ?? unknownBitrate) <
-                (best.audioBitrate ?? unknownBitrate)) {
+        if (best == null) {
+          best = f;
+          continue;
+        }
+        final fBr = f.audioBitrate ?? unknownBitrate;
+        final bBr = best.audioBitrate ?? unknownBitrate;
+        if (fBr < bBr ||
+            (fBr == bBr && _preferAudioTieBreak(f, best))) {
           best = f;
         }
       }
     } else {
       for (final f in formats) {
         if (hasOriginal && f.hasLanguageTag) continue;
-        if (best == null || (f.audioBitrate ?? 0) > (best.audioBitrate ?? 0)) {
+        if (best == null) {
+          best = f;
+          continue;
+        }
+        final fBr = f.audioBitrate ?? 0;
+        final bBr = best.audioBitrate ?? 0;
+        if (fBr > bBr ||
+            (fBr == bBr && _preferAudioTieBreak(f, best))) {
           best = f;
         }
       }
     }
     return _bestAudioForQualityCache[quality] = best;
+  }
+
+  static bool _preferAudioTieBreak(FormatInfo candidate, FormatInfo current) {
+    if (candidate.isHls != current.isHls) return !candidate.isHls;
+    if (candidate.isAacAudio != current.isAacAudio) return candidate.isAacAudio;
+    return (candidate.filesize != null) && (current.filesize == null);
   }
 
   /// Get available audio quality tiers for this video — lazy cached.
@@ -510,6 +585,7 @@ class FormatInfo {
   final int? sampleRate; // Audio sample rate
   final String? language; // Added for audio dubs
   final String? url; // Direct format URL for HEAD size probing (if yt-dlp provides it)
+  final String? protocol; // Stream protocol (e.g. https, m3u8, m3u8_native)
 
   FormatInfo({
     required this.formatId,
@@ -531,6 +607,7 @@ class FormatInfo {
     this.sampleRate,
     this.language,
     this.url,
+    this.protocol,
   });
 
   /// Copy with updated filesize (used for HEAD-probed size)
@@ -555,6 +632,7 @@ class FormatInfo {
       sampleRate: sampleRate,
       language: language,
       url: url,
+      protocol: protocol,
     );
   }
 
@@ -584,7 +662,84 @@ class FormatInfo {
       sampleRate: VideoInfo._asInt(json['asr']),
       language: json['language']?.toString(),
       url: json['url']?.toString(),
+      protocol: json['protocol']?.toString(),
     );
+  }
+
+  /// True for HLS/m3u8 manifest streams that download slowly segment-by-segment.
+  bool get isHls {
+    final proto = protocol?.toLowerCase() ?? '';
+    if (proto.contains('m3u8') || proto.contains('hls')) return true;
+    final u = url?.toLowerCase() ?? '';
+    if (u.contains('.m3u8')) return true;
+    if (u.contains('manifest.googlevideo.com') && u.contains('playlist')) {
+      return true;
+    }
+    return false;
+  }
+
+  bool get isMp4Container {
+    final ext = (extension ?? '').toLowerCase();
+    return ext == 'mp4' || ext == 'm4a';
+  }
+
+  bool get isWebmContainer => (extension ?? '').toLowerCase() == 'webm';
+
+  bool get isH264 {
+    final vc = (videoCodec ?? '').toLowerCase();
+    return vc.contains('avc') || vc.contains('h264');
+  }
+
+  bool get isH265 {
+    final vc = (videoCodec ?? '').toLowerCase();
+    return vc.contains('hevc') ||
+        vc.contains('h265') ||
+        vc.contains('hvc1') ||
+        vc.contains('hev1');
+  }
+
+  bool get isVp9 {
+    final vc = (videoCodec ?? '').toLowerCase();
+    return vc.contains('vp9') || vc.contains('vp09');
+  }
+
+  bool get isAv1 {
+    final vc = (videoCodec ?? '').toLowerCase();
+    return vc.contains('av01') || vc.contains('av1');
+  }
+
+  bool get isAacAudio {
+    final ac = (audioCodec ?? '').toLowerCase();
+    return ac.contains('mp4a') ||
+        ac.contains('aac') ||
+        (extension ?? '').toLowerCase() == 'm4a';
+  }
+
+  bool get isOpusAudio => (audioCodec ?? '').toLowerCase().contains('opus');
+
+  /// Resolves a decoder-safe merge container for a video+audio pair.
+  /// Returns null when no merge is needed (single-stream progressive or null video).
+  static String? resolveMergeContainer(
+    FormatInfo? video,
+    FormatInfo? audio, {
+    bool embedThumbnail = false,
+    bool embedSubtitles = false,
+  }) {
+    if (video == null || video.hasAudio) return null;
+    final mp4Video = video.isH264 ||
+        video.isH265 ||
+        video.isAv1 ||
+        (video.isMp4Container && !video.isVp9);
+    if (mp4Video && (audio == null || audio.isAacAudio)) {
+      return 'mp4';
+    }
+    if (video.isVp9 && (audio == null || audio.isOpusAudio)) {
+      if (!embedThumbnail && !embedSubtitles) {
+        return 'webm';
+      }
+      return 'mkv';
+    }
+    return 'mkv';
   }
 
   /// Best known exact or approximate size from yt-dlp (prefers exact).

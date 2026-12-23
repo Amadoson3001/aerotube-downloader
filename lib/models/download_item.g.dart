@@ -40,13 +40,14 @@ class DownloadItemAdapter extends TypeAdapter<DownloadItem> {
       embedSubtitles: fields[20] as bool? ?? false,
       sponsorBlock: fields[21] as bool? ?? false,
       useDownloadArchive: fields[22] as bool? ?? false,
+      mergeOutputFormat: fields[23] as String?,
     );
   }
 
   @override
   void write(BinaryWriter writer, DownloadItem obj) {
     writer
-      ..writeByte(23)
+      ..writeByte(24)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -92,7 +93,9 @@ class DownloadItemAdapter extends TypeAdapter<DownloadItem> {
       ..writeByte(21)
       ..write(obj.sponsorBlock)
       ..writeByte(22)
-      ..write(obj.useDownloadArchive);
+      ..write(obj.useDownloadArchive)
+      ..writeByte(23)
+      ..write(obj.mergeOutputFormat);
   }
 
   @override

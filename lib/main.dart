@@ -154,14 +154,15 @@ void main() {
                   return provider;
                 },
               ),
-            ChangeNotifierProvider<DownloadProvider>(
-              create: (context) => DownloadProvider(
-                ytdlpService,
-                notificationService,
-                context.read<PlatformSettingsProvider>(),
-                hiveReady: hiveReady,
+            if (!PlatformUtils.isMobile)
+              ChangeNotifierProvider<DownloadProvider>(
+                create: (context) => DownloadProvider(
+                  ytdlpService,
+                  notificationService,
+                  context.read<PlatformSettingsProvider>(),
+                  hiveReady: hiveReady,
+                ),
               ),
-            ),
             ChangeNotifierProvider(
               create: (_) => PlaylistProvider(ytdlpService: ytdlpService),
             ),

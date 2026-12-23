@@ -48,22 +48,32 @@ class _VideoConfigurationWidgetState extends State<VideoConfigurationWidget> {
 
   @override
   Widget build(BuildContext context) {
-    final videoProvider = context.watch<VideoProvider>();
+    final viewState = context.select<
+        VideoProvider,
+        ({bool isLoading, bool hasError, bool hasVideo, String? videoId})>(
+      (p) => (
+        isLoading: p.isLoading,
+        hasError: p.hasError,
+        hasVideo: p.hasVideo,
+        videoId: p.videoInfo?.id,
+      ),
+    );
+    final videoProvider = context.read<VideoProvider>();
     final aero = context.aero;
 
-    if (!videoProvider.hasVideo &&
-        !videoProvider.isLoading &&
-        !videoProvider.hasError) {
+    if (!viewState.hasVideo &&
+        !viewState.isLoading &&
+        !viewState.hasError) {
       return const SizedBox.shrink();
     }
 
     final Widget content;
-    if (videoProvider.isLoading) {
+    if (viewState.isLoading) {
       content = KeyedSubtree(
         key: const ValueKey('vcfg-loading'),
         child: _buildLoadingState(aero, videoProvider),
       );
-    } else if (videoProvider.hasError) {
+    } else if (viewState.hasError) {
       content = KeyedSubtree(
         key: const ValueKey('vcfg-error'),
         child: _buildErrorState(context, aero, videoProvider),
@@ -99,27 +109,35 @@ class _VideoConfigurationWidgetState extends State<VideoConfigurationWidget> {
                                         constraints: const BoxConstraints(
                                           maxWidth: 520,
                                         ),
-                                        child: _buildVideoSummary(
-                                          context,
-                                          aero,
-                                          videoProvider,
-                                          video,
+                                        child: RepaintBoundary(
+                                          child: _buildVideoSummary(
+                                            context,
+                                            aero,
+                                            videoProvider,
+                                            video,
+                                          ),
                                         ),
                                       ),
                                     ),
                                     const SizedBox(height: AeroSpace.xl),
                                     Divider(height: 1, color: aero.outline),
                                     const SizedBox(height: AeroSpace.xl),
-                                    _buildConfigurationOptions(
-                                      context,
-                                      aero,
-                                      videoProvider,
+                                    Consumer<VideoProvider>(
+                                      builder: (context, vp, _) =>
+                                          _buildConfigurationOptions(
+                                            context,
+                                            aero,
+                                            vp,
+                                          ),
                                     ),
                                   ],
                                 ),
                               ),
                             ),
-                            _buildBottomActionBar(context, aero, videoProvider),
+                            Consumer<VideoProvider>(
+                              builder: (context, vp, _) =>
+                                  _buildBottomActionBar(context, aero, vp),
+                            ),
                           ],
                         )
                       : Row(
@@ -127,20 +145,21 @@ class _VideoConfigurationWidgetState extends State<VideoConfigurationWidget> {
                           children: [
                             Expanded(
                               flex: 40,
-                              child: _buildLeftPane(
-                                context,
-                                aero,
-                                videoProvider,
-                                video,
+                              child: RepaintBoundary(
+                                child: _buildLeftPane(
+                                  context,
+                                  aero,
+                                  videoProvider,
+                                  video,
+                                ),
                               ),
                             ),
                             Container(width: 1, color: aero.outline),
                             Expanded(
                               flex: 60,
-                              child: _buildRightPane(
-                                context,
-                                aero,
-                                videoProvider,
+                              child: Consumer<VideoProvider>(
+                                builder: (context, vp, _) =>
+                                    _buildRightPane(context, aero, vp),
                               ),
                             ),
                           ],

@@ -536,6 +536,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
     bool sponsorBlock = false,
     bool useDownloadArchive = false,
     int? estimatedFileSize,
+    String? mergeOutputFormat,
   }) async {
     LoggingService().info(
       'Queued download: ${video.title} (${mode.name})',
@@ -585,6 +586,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
       embedSubtitles: embedSubtitles,
       sponsorBlock: sponsorBlock,
       useDownloadArchive: useDownloadArchive,
+      mergeOutputFormat: mergeOutputFormat,
       totalBytes: normalizedSize,
     );
 
@@ -614,6 +616,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
     bool sponsorBlock = false,
     bool useDownloadArchive = false,
     int? estimatedFileSize,
+    String? mergeOutputFormat,
   }) async {
     if (videos.isEmpty) return;
 
@@ -668,6 +671,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
         embedSubtitles: embedSubtitles,
         sponsorBlock: sponsorBlock,
         useDownloadArchive: useDownloadArchive,
+        mergeOutputFormat: mergeOutputFormat,
         totalBytes: normalizedBatchSize,
       );
 
@@ -842,6 +846,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
         embedSubtitles: item.embedSubtitles,
         sponsorBlock: item.sponsorBlock,
         archivePath: archivePath,
+        mergeOutputFormat: item.mergeOutputFormat,
       );
 
       if (!_preStartStillCurrent(item.id, generation)) {

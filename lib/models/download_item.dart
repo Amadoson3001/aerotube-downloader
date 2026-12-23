@@ -99,6 +99,9 @@ class DownloadItem {
   @HiveField(22)
   final bool useDownloadArchive;
 
+  @HiveField(23)
+  final String? mergeOutputFormat;
+
   bool thumbnailExists;
 
   String? statusText;
@@ -127,6 +130,7 @@ class DownloadItem {
     this.embedSubtitles = false,
     this.sponsorBlock = false,
     this.useDownloadArchive = false,
+    this.mergeOutputFormat,
     this.thumbnailExists = false,
     this.statusText,
   });
@@ -182,6 +186,7 @@ class DownloadItem {
     bool? embedSubtitles,
     bool? sponsorBlock,
     bool? useDownloadArchive,
+    Object? mergeOutputFormat = _sentinel,
     bool? thumbnailExists,
     Object? statusText = _sentinel,
   }) {
@@ -229,6 +234,9 @@ class DownloadItem {
       embedSubtitles: embedSubtitles ?? this.embedSubtitles,
       sponsorBlock: sponsorBlock ?? this.sponsorBlock,
       useDownloadArchive: useDownloadArchive ?? this.useDownloadArchive,
+      mergeOutputFormat: identical(mergeOutputFormat, _sentinel)
+          ? this.mergeOutputFormat
+          : (mergeOutputFormat as String?),
       thumbnailExists: thumbnailExists ?? this.thumbnailExists,
       statusText: identical(statusText, _sentinel)
           ? this.statusText

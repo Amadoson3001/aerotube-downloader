@@ -73,6 +73,16 @@ class YtdlpService implements YtdlpToolService {
   String? _cachedVersion;
   String? _extractorCachePath;
   String? _pluginDirPath;
+  String? _aria2cPath;
+  bool _aria2cChecked = false;
+  static final RegExp _aria2cLineRegex = RegExp(
+    r'\[#[0-9a-fA-F]{6}\s+[^\s(]+\((\d+(?:\.\d+)?)%\)(?:.*?DL:([0-9]*\.?[0-9]+)\s*([KMG]?i?)B)?(?:.*?ETA:([^\s\]]+))?',
+    caseSensitive: false,
+  );
+  static final RegExp _aria2cEtaPartRegex = RegExp(
+    r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?',
+    caseSensitive: false,
+  );
 
   static const String _ejsCachePluginSource = '''import os
 import sys
@@ -266,6 +276,7 @@ _prune_challenge_cache()
     try {
       final dir = await getApplicationSupportDirectory();
       await _ensureExtractorCacheAndPlugin();
+      await _detectAria2c(dir.path);
       final executableName = PlatformUtils.isWindows ? 'yt-dlp.exe' : 'yt-dlp';
       final localPath = p.join(dir.path, 'bin', executableName);
       final localFile = File(localPath);
@@ -307,6 +318,39 @@ _prune_challenge_cache()
       _isInitialized = true;
     } catch (e) {
       // Fallback to system PATH if initialization fails
+    }
+  }
+
+  Future<void> _detectAria2c(String supportDir) async {
+    if (_aria2cChecked) return;
+    _aria2cChecked = true;
+    try {
+      final name = PlatformUtils.isWindows ? 'aria2c.exe' : 'aria2c';
+      final localCandidate = p.join(supportDir, 'bin', name);
+      if (await File(localCandidate).exists()) {
+        _aria2cPath = localCandidate;
+        return;
+      }
+      final ytdlpSibling = p.join(p.dirname(_ytdlpPath), name);
+      if (_ytdlpPath != 'yt-dlp' && await File(ytdlpSibling).exists()) {
+        _aria2cPath = ytdlpSibling;
+        return;
+      }
+      final locator = PlatformUtils.isWindows ? 'where' : 'which';
+      final result = await Process.run(locator, ['aria2c'])
+          .timeout(const Duration(seconds: 2));
+      if (result.exitCode == 0) {
+        final first = result.stdout
+            .toString()
+            .split('\n')
+            .map((l) => l.trim())
+            .firstWhere((l) => l.isNotEmpty, orElse: () => '');
+        if (first.isNotEmpty) {
+          _aria2cPath = first;
+        }
+      }
+    } catch (_) {
+      _aria2cPath = null;
     }
   }
 
@@ -1631,35 +1675,59 @@ _prune_challenge_cache()
     // Only fetch/write thumbnail when embedThumbnail is enabled (avoids an
     // unnecessary HTTP request and disk write on every download).
     if (embedThumbnail) {
-      args.add('--write-thumbnail');
+      args.addAll(['--write-thumbnail', '--convert-thumbnails', 'jpg']);
+    }
+
+    final hasSubsToEmbed =
+        embedSubtitles && subtitleLanguages != null && subtitleLanguages.isNotEmpty;
+
+    String adaptiveFallback(int? height) {
+      if (height != null && height <= 1080) {
+        return 'bestvideo[height<=$height][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[height<=$height][protocol^=http]+bestaudio[protocol^=http]/best[height<=$height][ext=mp4]/best[height<=$height]/best';
+      }
+      if (height != null) {
+        return 'bestvideo[height<=$height][vcodec^=vp9][protocol^=http]+bestaudio[ext=webm][protocol^=http]/bestvideo[height<=$height][protocol^=http]+bestaudio[protocol^=http]/best[height<=$height]/best';
+      }
+      return 'bestvideo[height<=1080][vcodec^=avc1][protocol^=http]+bestaudio[ext=m4a][protocol^=http]/bestvideo[protocol^=http]+bestaudio[protocol^=http]/best[ext=mp4]/best';
+    }
+
+    void addMergeContainerArgs(String? explicit) {
+      var container = _resolveMergeContainer(explicit, outputPath, targetHeight: targetHeight);
+      if (container == 'webm' && (embedThumbnail || hasSubsToEmbed)) {
+        container = 'mkv';
+      }
+      if (container != null) {
+        args.addAll(['--merge-output-format', container]);
+        if (container == 'mp4') {
+          args.addAll(['--postprocessor-args', 'Merger+ffmpeg_o:-movflags +faststart']);
+        }
+      }
     }
 
     if (audioOnly) {
-      // Audio only mode
-      if (audioFormatId != null) {
-        // Only force format if it's not a generic 'best' selection
-        // to avoid redundant transcoding.
-        if (audioFormatId != 'bestaudio' && audioFormatId != 'best') {
-          args.addAll(['-f', audioFormatId]);
-        }
+      // Audio only mode: prefer native AAC/m4a to avoid unnecessary CPU transcoding.
+      if (audioFormatId != null &&
+          audioFormatId != 'bestaudio' &&
+          audioFormatId != 'best') {
+        args.addAll([
+          '-f',
+          '$audioFormatId/bestaudio[ext=m4a][protocol^=http]/bestaudio',
+        ]);
+      } else {
+        args.addAll([
+          '-f',
+          'bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio',
+        ]);
       }
       args.addAll([
         '-x', // Extract audio
-        '--audio-format', 'mp3',
+        '--audio-format', 'm4a',
         '--audio-quality', audioQuality ?? '0', // Default to 0 (Best)
       ]);
     } else if (formatId != null && audioFormatId != null) {
-      // Separate video and audio streams - strictly use selected formats
-      args.addAll(['-f', '$formatId+$audioFormatId']);
-
-      // H3: outputPath is an yt-dlp output TEMPLATE (`%(title)s [%(id)s].%(ext)s`),
-      // so p.extension() returns `.%(ext)s` and never matches a real container.
-      // Prefer an explicit mergeOutputFormat; otherwise default to mp4 (matches
-      // the preferred format ladder: bestvideo[ext=mp4]+bestaudio[ext=m4a]).
-      final container = _resolveMergeContainer(mergeOutputFormat, outputPath);
-      if (container != null) {
-        args.addAll(['--merge-output-format', container]);
-      }
+      // Separate video and audio streams with non-HLS adaptive fallback.
+      args.addAll(['-f', '$formatId+$audioFormatId/${adaptiveFallback(targetHeight)}']);
+      addMergeContainerArgs(mergeOutputFormat);
     } else if (formatId != null) {
       // Single format with fallback - skip if it's a live stream format (9x range)
       final isLikelyLiveFormat =
@@ -1667,27 +1735,19 @@ _prune_challenge_cache()
           int.parse(formatId) >= 90 &&
           int.parse(formatId) <= 99;
       if (isLikelyLiveFormat) {
-        // Use best quality instead of live stream format
-        args.addAll([
-          '-f',
-          'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
-        ]);
+        args.addAll(['-f', adaptiveFallback(targetHeight)]);
+        addMergeContainerArgs(mergeOutputFormat);
       } else {
-        // Strictly use the specified single format
-        args.addAll(['-f', formatId]);
+        if (formatId.contains('+')) {
+          args.addAll(['-f', '$formatId/${adaptiveFallback(targetHeight)}']);
+          addMergeContainerArgs(mergeOutputFormat);
+        } else {
+          args.addAll(['-f', '$formatId/best[ext=mp4]/best']);
+        }
       }
-    } else if (targetHeight != null) {
-      // User specified max resolution - apply height filter
-      args.addAll([
-        '-f',
-        'bestvideo[height<=$targetHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$targetHeight]+bestaudio/best[height<=$targetHeight][ext=mp4]/best[height<=$targetHeight]',
-      ]);
     } else {
-      // Best quality default with comprehensive fallback chain
-      args.addAll([
-        '-f',
-        'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best',
-      ]);
+      args.addAll(['-f', adaptiveFallback(targetHeight)]);
+      addMergeContainerArgs(mergeOutputFormat);
     }
 
     args.addAll(['--', _validateUrl(url)]);
@@ -1706,8 +1766,12 @@ _prune_challenge_cache()
 
   /// Resolve --merge-output-format for dual-stream downloads.
   /// Explicit container wins; a concrete (non-template) extension is used next;
-  /// otherwise default to mp4 so the container matches the preferred ladder.
-  static String? _resolveMergeContainer(String? explicit, String outputPath) {
+  /// >1080p defaults to mkv (VP9+Opus); otherwise mp4 (H.264+AAC).
+  static String? _resolveMergeContainer(
+    String? explicit,
+    String outputPath, {
+    int? targetHeight,
+  }) {
     if (explicit != null &&
         explicit.isNotEmpty &&
         _allowedMergeContainers.contains(explicit.toLowerCase())) {
@@ -1719,8 +1783,9 @@ _prune_challenge_cache()
         _allowedMergeContainers.contains(ext)) {
       return ext;
     }
-    // Template path (default desktop flow): yt-dlp would otherwise pick its
-    // own default (often mkv). Force mp4 to match the mp4+m4a format ladder.
+    if (targetHeight != null && targetHeight > 1080) {
+      return 'mkv';
+    }
     return 'mp4';
   }
 
@@ -1734,6 +1799,7 @@ _prune_challenge_cache()
       '--ignore-config',
       '--newline',
       '--no-playlist',
+      '--continue',
       if (_extractorCachePath != null) ...['--cache-dir', _extractorCachePath!],
       if (_pluginDirPath != null) ...['--plugin-dirs', _pluginDirPath!],
       // Titles with | : * ? " < > \ break NTFS writes. yt-dlp replaces them
@@ -1757,6 +1823,12 @@ _prune_challenge_cache()
       '64K',
       '--http-chunk-size',
       '10M',
+      if (_aria2cPath != null) ...[
+        '--downloader',
+        'http,ftp:$_aria2cPath',
+        '--downloader-args',
+        'aria2c:-x 8 -s 8 -k 1M --file-allocation=none --max-tries=5 --retry-wait=2 --summary-interval=1 --console-log-level=warn',
+      ],
       '--no-warnings',
     ];
 
@@ -1903,6 +1975,43 @@ _prune_challenge_cache()
           eta: 0,
           status: DownloadStatus.merging,
         );
+      }
+
+      final ariaMatch = _aria2cLineRegex.firstMatch(line);
+      if (ariaMatch != null) {
+        final percent = double.tryParse(ariaMatch.group(1) ?? '');
+        if (percent != null) {
+          double? ariaSpeed;
+          final speedNum = double.tryParse(ariaMatch.group(2) ?? '');
+          if (speedNum != null) {
+            final unit = (ariaMatch.group(3) ?? '').toLowerCase();
+            ariaSpeed =
+                speedNum *
+                switch (unit) {
+                  'k' || 'ki' => 1024,
+                  'm' || 'mi' => 1024 * 1024,
+                  'g' || 'gi' => 1024 * 1024 * 1024,
+                  _ => 1,
+                };
+          }
+          int? ariaEta;
+          final etaRaw = ariaMatch.group(4);
+          if (etaRaw != null && etaRaw.isNotEmpty) {
+            final etaParts = _aria2cEtaPartRegex.firstMatch(etaRaw);
+            if (etaParts != null) {
+              final h = int.tryParse(etaParts.group(1) ?? '0') ?? 0;
+              final m = int.tryParse(etaParts.group(2) ?? '0') ?? 0;
+              final s = int.tryParse(etaParts.group(3) ?? '0') ?? 0;
+              final total = h * 3600 + m * 60 + s;
+              if (total > 0 || etaRaw.contains('0s')) ariaEta = total;
+            }
+          }
+          return DownloadProgress(
+            progress: (percent / 100).clamp(0.0, 1.0),
+            speed: ariaSpeed,
+            eta: ariaEta,
+          );
+        }
       }
 
       return null;

@@ -174,6 +174,9 @@ class _AeroChipState extends State<AeroChip> {
     );
 
     if (widget.onTap != null && widget.enabled) {
+      final platform = Theme.of(context).platform;
+      final isTouch =
+          platform == TargetPlatform.android || platform == TargetPlatform.iOS;
       chip = SpringScale(
         pressed: _isPressed,
         pressedScale: 0.95,
@@ -182,7 +185,8 @@ class _AeroChipState extends State<AeroChip> {
       chip = FocusableActionDetector(
         enabled: widget.enabled,
         onShowFocusHighlight: (v) => setState(() => _isFocused = v),
-        onShowHoverHighlight: (v) => setState(() => _isHovered = v),
+        onShowHoverHighlight:
+            isTouch ? null : (v) => setState(() => _isHovered = v),
         actions: <Type, Action<Intent>>{
           ActivateIntent: CallbackAction<ActivateIntent>(
             onInvoke: (_) {
@@ -406,6 +410,9 @@ class _FormatChipState extends State<FormatChip> {
     );
 
     if (widget.onTap != null && widget.enabled) {
+      final platform = Theme.of(context).platform;
+      final isTouch =
+          platform == TargetPlatform.android || platform == TargetPlatform.iOS;
       chip = SpringScale(
         pressed: _isPressed,
         pressedScale: 0.95,
@@ -414,7 +421,8 @@ class _FormatChipState extends State<FormatChip> {
       chip = FocusableActionDetector(
         enabled: widget.enabled,
         mouseCursor: SystemMouseCursors.click,
-        onShowHoverHighlight: (v) => setState(() => _isHovered = v),
+        onShowHoverHighlight:
+            isTouch ? null : (v) => setState(() => _isHovered = v),
         shortcuts: const <ShortcutActivator, Intent>{
           SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
           SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),

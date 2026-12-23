@@ -24,6 +24,8 @@ class AndroidStorageService {
   static void invalidatePathCache() {
     _cachedPublicDownloadPath = null;
     _cachedPublicPathAt = null;
+    _lastWritableCheckAt = null;
+    _lastWritableResult = null;
     _writableCache.clear();
   }
 
@@ -307,8 +309,14 @@ class AndroidStorageService {
     }
   }
 
+  static DateTime? _lastWritableCheckAt;
+  static bool? _lastWritableResult;
+  static const Duration _publicWritableCacheTtl = Duration(seconds: 30);
+
   /// Open system settings page to grant "All files access" (MANAGE_EXTERNAL_STORAGE)
   Future<bool> openManageStorageSettings() async {
+    _lastWritableCheckAt = null;
+    _lastWritableResult = null;
     if (!PlatformUtils.isAndroid) return false;
     try {
       const channel = MethodChannel('com.aerotube.youtube_downloader/permissions');
@@ -341,14 +349,28 @@ class AndroidStorageService {
   }
 
   /// True when public Downloads/AeroTube can be created and written.
+  /// Positive results are cached for 30s to avoid repeated FUSE probe I/O.
   Future<bool> canWritePublicDownloads() async {
     if (!PlatformUtils.isAndroid) return true;
+    final checkedAt = _lastWritableCheckAt;
+    if (_lastWritableResult == true &&
+        checkedAt != null &&
+        DateTime.now().difference(checkedAt) < _publicWritableCacheTtl) {
+      return true;
+    }
     try {
       const channel = MethodChannel('com.aerotube.youtube_downloader/permissions');
       final ok = await channel.invokeMethod<bool>('canWritePublicDownloads');
-      if (ok != null) return ok;
+      if (ok != null) {
+        _lastWritableResult = ok;
+        _lastWritableCheckAt = DateTime.now();
+        return ok;
+      }
     } catch (_) {}
-    return _isPathWritable('/storage/emulated/0/Download/AeroTube');
+    final writable = await _isPathWritable('/storage/emulated/0/Download/AeroTube');
+    _lastWritableResult = writable;
+    _lastWritableCheckAt = DateTime.now();
+    return writable;
   }
 
   /// Check whether storage is currently accessible without showing a prompt.
@@ -394,15 +416,21 @@ class AndroidStorageService {
   Future<bool> requestStoragePermission() async {
     if (!PlatformUtils.isAndroid) return true;
 
-    // Fast path: already writable.
+    // Fast path: already writable (uses 30s cache when previously verified).
     if (await canWritePublicDownloads()) return true;
 
+    _lastWritableCheckAt = null;
+    _lastWritableResult = null;
     try {
       const channel = MethodChannel('com.aerotube.youtube_downloader/permissions');
       final granted = await channel
           .invokeMethod<bool>('requestStoragePermission')
           .timeout(const Duration(seconds: 90));
-      if (granted == true) return true;
+      if (granted == true) {
+        _lastWritableResult = true;
+        _lastWritableCheckAt = DateTime.now();
+        return true;
+      }
     } on PlatformException catch (e) {
       if (_isConcurrentPermissionRequestError(e)) {
         // Another request is in flight; poll briefly for the outcome.

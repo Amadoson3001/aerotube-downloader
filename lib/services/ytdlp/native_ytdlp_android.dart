@@ -400,6 +400,7 @@ class NativeYtdlpAndroid {
     int? targetHeight,
     String? audioQuality,
     int? concurrentFragments,
+    String? mergeOutputFormat,
   }) async {
     try {
       final validatedUrl = _validateUrl(url);
@@ -421,6 +422,7 @@ class NativeYtdlpAndroid {
         'target_height': targetHeight,
         'audio_quality': audioQuality,
         'concurrent_fragments': concurrentFragments,
+        'merge_output_format': mergeOutputFormat,
       }).timeout(const Duration(seconds: 30));
 
       if (result == null) {
