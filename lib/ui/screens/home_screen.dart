@@ -631,7 +631,7 @@ class _ActiveDownloadCard extends StatelessWidget {
   String _formatActiveSubtitle() {
     switch (item.status) {
       case DownloadStatus.merging:
-        return 'Merging audio & video…';
+        return item.audioOnly ? 'Converting audio…' : 'Merging audio & video…';
       case DownloadStatus.paused:
         return 'Paused';
       case DownloadStatus.queued:
@@ -639,15 +639,18 @@ class _ActiveDownloadCard extends StatelessWidget {
       case DownloadStatus.pending:
         return 'Preparing…';
       default:
-        final speedMb = (item.speed / (1024 * 1024)).toStringAsFixed(1);
-        final quality = item.videoQuality ?? (item.audioOnly ? 'MP3' : 'MP4');
+        final quality = item.videoQuality ?? (item.audioOnly ? 'M4A' : 'MP4');
+        final parts = <String>[quality];
+        if (item.speed > 0) {
+          parts.add(item.formattedSpeed);
+        }
         if (item.eta > 0) {
           final m = item.eta ~/ 60;
           final s = item.eta % 60;
           final etaStr = m > 0 ? '${m}m ${s}s' : '${s}s';
-          return '$quality · $speedMb MB/s · $etaStr left';
+          parts.add('$etaStr left');
         }
-        return '$quality · $speedMb MB/s';
+        return parts.join(' · ');
     }
   }
 
@@ -656,12 +659,16 @@ class _ActiveDownloadCard extends StatelessWidget {
     final colors = context.aero;
     final dp = context.read<DownloadProvider>();
     final clampedProgress = item.progress.clamp(0.0, 1.0);
+    final isMerging = item.status == DownloadStatus.merging;
     final isIdleZero =
         item.status == DownloadStatus.paused ||
         item.status == DownloadStatus.queued ||
         item.status == DownloadStatus.pending;
-    final progressValue =
-        isIdleZero ? clampedProgress : (clampedProgress > 0 ? clampedProgress : null);
+    final progressValue = isMerging
+        ? null
+        : (isIdleZero
+              ? clampedProgress
+              : (clampedProgress > 0 ? clampedProgress : null));
 
     return Padding(
       padding: const EdgeInsets.only(bottom: AeroSpace.sm),
@@ -702,16 +709,22 @@ class _ActiveDownloadCard extends StatelessWidget {
                       ),
                       const SizedBox(width: 6),
                       Text(
-                        '${(clampedProgress * 100).toInt()}%',
+                        isMerging
+                            ? (item.audioOnly ? 'Converting' : 'Merging')
+                            : '${(clampedProgress * 100).toInt()}%',
                         style: AeroText.label.withTabularFigures().copyWith(
-                          color: colors.primary,
+                          color: isMerging ? colors.info : colors.primary,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 5),
-                  AeroProgress(value: progressValue, height: 4.0),
+                  AeroProgress(
+                    value: progressValue,
+                    height: 4.0,
+                    color: isMerging ? colors.info : null,
+                  ),
                   const SizedBox(height: 4),
                   Row(
                     children: [

@@ -35,11 +35,27 @@ internal fun shouldEmitProgressNotification(
     nowMs: Long,
     minIntervalMs: Long = 1000L,
     minDelta: Float = 0.01f,
+    forceEmit: Boolean = false,
 ): Boolean {
+    if (forceEmit) return true
     if (lastProgress == null || lastTimeMs == null) return true
     if (progress >= 1f) return true
     if (nowMs - lastTimeMs >= minIntervalMs) return true
     return abs(progress - lastProgress) >= minDelta
+}
+
+/**
+ * Pure notification body formatter for a single active download.
+ * Avoids appending a duplicate or misleading percentage when indeterminate
+ * (e.g. preparing or merging) or when [statusText] already contains `%`.
+ */
+internal fun formatSingleNotificationContent(
+    statusText: String,
+    progress: Float,
+    isIndeterminate: Boolean,
+): String {
+    if (isIndeterminate || statusText.contains("%")) return statusText
+    return "$statusText • ${(progress.coerceIn(0f, 1f) * 100).toInt()}%"
 }
 
 /**
@@ -183,12 +199,17 @@ class DownloadService : Service() {
         }
     }
 
-    private fun createForegroundNotification(contentText: String, progress: Int): Notification {
+    private fun createForegroundNotification(
+        contentText: String,
+        progress: Int,
+        contentTitle: String = "Active Downloads",
+        indeterminate: Boolean = false,
+    ): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Active Downloads")
+            .setContentTitle(contentTitle)
             .setContentText(contentText)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setProgress(100, progress, progress == 0 && activeDownloads.isNotEmpty())
+            .setProgress(100, progress, indeterminate)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -272,24 +293,40 @@ class DownloadService : Service() {
      * [updateNotification] to ~1 Hz or a 1-percentage-point jump per download.
      * Completion is always emitted.
      */
-    fun reportProgress(downloadId: String, progress: Float, statusText: String?) {
+    fun reportProgress(
+        downloadId: String,
+        progress: Float,
+        statusText: String?,
+        isIndeterminate: Boolean = false,
+        forceEmit: Boolean = false,
+    ) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            reportProgressOnMain(downloadId, progress, statusText)
+            reportProgressOnMain(downloadId, progress, statusText, isIndeterminate, forceEmit)
         } else {
             val fraction = progress
             val text = statusText
-            mainHandler.post { reportProgressOnMain(downloadId, fraction, text) }
+            mainHandler.post {
+                reportProgressOnMain(downloadId, fraction, text, isIndeterminate, forceEmit)
+            }
         }
     }
 
-    private fun reportProgressOnMain(downloadId: String, progress: Float, statusText: String?) {
+    private fun reportProgressOnMain(
+        downloadId: String,
+        progress: Float,
+        statusText: String?,
+        isIndeterminate: Boolean = false,
+        forceEmit: Boolean = false,
+    ) {
         val task = activeDownloads[downloadId]
         if (task == null) {
             Log.d(TAG, "reportProgress: unknown downloadId $downloadId, ignoring")
             return
         }
         val clamped = progress.coerceIn(0f, 1f)
-        task.updateProgress(clamped, statusText)
+        val modeChanged = task.isIndeterminate != isIndeterminate ||
+            (isIndeterminate && statusText != null && task.statusText != statusText)
+        task.updateProgress(clamped, statusText, isIndeterminate)
 
         val now = System.currentTimeMillis()
         val last = lastNotify[downloadId]
@@ -298,6 +335,7 @@ class DownloadService : Service() {
                 lastTimeMs = last?.second,
                 progress = clamped,
                 nowMs = now,
+                forceEmit = forceEmit || modeChanged,
             )
         ) {
             lastNotify[downloadId] = clamped to now
@@ -375,7 +413,11 @@ class DownloadService : Service() {
 
     private fun startInForegroundIfNeeded(contentText: String, progress: Int) {
         if (isForegroundStarted) return
-        val notification = createForegroundNotification(contentText, progress)
+        val notification = createForegroundNotification(
+            contentText,
+            progress,
+            indeterminate = progress == 0,
+        )
         when {
             // API 35+: declare both types so FFmpeg post-processing
             // (merge/thumbnail embed) is covered by mediaProcessing and a
@@ -424,7 +466,11 @@ class DownloadService : Service() {
             // terminal event; tearing the service down immediately forces a
             // background startForegroundService, which Android 12+ rejects.
             if (!stopping && isForegroundStarted) {
-                val waiting = createForegroundNotification("Waiting for the next download…", 0)
+                val waiting = createForegroundNotification(
+                    "Waiting for the next download…",
+                    0,
+                    indeterminate = true,
+                )
                 notificationManager.notify(NOTIFICATION_ID, waiting)
                 mainHandler.removeCallbacks(idleStopRunnable)
                 mainHandler.postDelayed(idleStopRunnable, idleStopDelayMs)
@@ -436,19 +482,42 @@ class DownloadService : Service() {
 
         val activeCount = activeDownloads.size
         var progressSum = 0.0f
+        var allIndeterminate = true
         var firstTask: DownloadTask? = null
         for (task in activeDownloads.values) {
             if (firstTask == null) firstTask = task
             progressSum += task.progress
+            if (!task.isIndeterminate) allIndeterminate = false
         }
         val totalProgress = if (activeCount > 0) progressSum / activeCount else 0f
-        val contentText = if (activeCount == 1 && firstTask != null) {
-            "${firstTask.statusText} • ${(firstTask.progress * 100).toInt()}%"
+        val notification = if (activeCount == 1 && firstTask != null) {
+            val indeterminate = firstTask.isIndeterminate || firstTask.progress <= 0f
+            val contentTitle = firstTask.title.takeIf { it.isNotBlank() && it != "Downloading..." }
+                ?: "Active Downloads"
+            val contentText = formatSingleNotificationContent(
+                statusText = firstTask.statusText,
+                progress = firstTask.progress,
+                isIndeterminate = indeterminate,
+            )
+            createForegroundNotification(
+                contentText = contentText,
+                progress = (firstTask.progress.coerceIn(0f, 1f) * 100).toInt(),
+                contentTitle = contentTitle,
+                indeterminate = indeterminate,
+            )
         } else {
-            "$activeCount downloads active"
+            val contentText = if (allIndeterminate) {
+                "$activeCount downloads active"
+            } else {
+                "$activeCount downloads active • ${(totalProgress * 100).toInt()}%"
+            }
+            createForegroundNotification(
+                contentText = contentText,
+                progress = (totalProgress.coerceIn(0f, 1f) * 100).toInt(),
+                contentTitle = "Active Downloads",
+                indeterminate = allIndeterminate,
+            )
         }
-
-        val notification = createForegroundNotification(contentText, (totalProgress * 100).toInt())
         notificationManager.notify(NOTIFICATION_ID, notification)
     }
 
@@ -464,9 +533,15 @@ class DownloadService : Service() {
     ) {
         var progress: Float = 0.0f
         var statusText: String = "Starting download..."
+        var isIndeterminate: Boolean = true
 
-        fun updateProgress(newProgress: Float, newStatusText: String?) {
+        fun updateProgress(
+            newProgress: Float,
+            newStatusText: String?,
+            newIsIndeterminate: Boolean = false,
+        ) {
             progress = newProgress
+            isIndeterminate = newIsIndeterminate
             if (newStatusText != null) {
                 statusText = newStatusText
             }

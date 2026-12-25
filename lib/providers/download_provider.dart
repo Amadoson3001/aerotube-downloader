@@ -53,6 +53,10 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
     caseSensitive: false,
   );
   static final RegExp _whitespaceRegex = RegExp(r'\s+');
+  static final RegExp _infoFormatsRegex = RegExp(
+    r'\[info\]\s+\S+:\s+Downloading\s+\d+\s+format\(s\):\s+(.+)',
+    caseSensitive: false,
+  );
   static const int _maxStderrBufferChars = 32768;
 
   // Short-TTL cache for disk space per root drive so batch starts don't
@@ -867,12 +871,24 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
 
       // Handle Output - B5 fix: retain subscriptions to await done.
       // LineSplitter keeps a trailing partial line instead of splitting raw chunks.
+      bool hasStartedMediaDownload = false;
+      bool isDualStream = !item.audioOnly &&
+          (item.audioFormatId != null ||
+              item.formatId == null ||
+              item.formatId!.contains('+'));
+      int mediaStreamIndex = 0;
+
       final stdoutSub = process.stdout
           .transform(const SystemEncoding().decoder)
           .transform(const LineSplitter())
           .listen((line) {
           if (!_startStillCurrent(item.id, generation)) return;
           if (line.trim().isEmpty) return;
+
+          final fmtMatch = _infoFormatsRegex.firstMatch(line);
+          if (fmtMatch != null && !item.audioOnly) {
+            isDualStream = fmtMatch.group(1)!.contains('+');
+          }
 
           // Check for thumbnail path
           if (line.contains('Writing video thumbnail') ||
@@ -896,6 +912,7 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
           final progress = YtdlpService.parseProgress(
             line,
             audioOnly: item.audioOnly,
+            hasStartedDownload: hasStartedMediaDownload,
           );
           if (progress != null) {
             final idx = _activeIndexById[item.id];
@@ -906,16 +923,61 @@ class DownloadProvider extends ChangeNotifier with WidgetsBindingObserver {
               // back to downloading, or the killed process is stored as failed.
               final current = _activeDownloads[idx];
               final isMerging = progress.status == DownloadStatus.merging;
-              final nextSpeed = isMerging ? 0.0 : progress.speed;
-              final nextEta = isMerging ? 0 : progress.eta;
-              final nextStatus = progress.status ?? current.status;
+              if (progress.status == DownloadStatus.downloadingVideo ||
+                  progress.status == DownloadStatus.downloadingAudio) {
+                hasStartedMediaDownload = true;
+                if (line.contains('[download] Destination:')) {
+                  mediaStreamIndex = isDualStream
+                      ? (mediaStreamIndex + 1).clamp(1, 2)
+                      : 1;
+                }
+              } else if (progress.status == null) {
+                hasStartedMediaDownload = true;
+                if (mediaStreamIndex == 0) {
+                  mediaStreamIndex = 1;
+                }
+              }
+
+              final DownloadStatus nextStatus;
+              if (progress.status != null) {
+                nextStatus = progress.status!;
+              } else if (current.status == DownloadStatus.downloadingAudio ||
+                  current.status == DownloadStatus.downloadingVideo) {
+                nextStatus = current.status;
+              } else {
+                nextStatus = (item.audioOnly || mediaStreamIndex >= 2)
+                    ? DownloadStatus.downloadingAudio
+                    : DownloadStatus.downloadingVideo;
+              }
+
+              final double mappedProgress;
+              if (isMerging) {
+                final floor = current.progress > 0.95 ? current.progress : 0.95;
+                mappedProgress = floor.clamp(0.0, 0.97).toDouble();
+              } else if (isDualStream) {
+                final rawBand =
+                    (mediaStreamIndex >= 2 ||
+                        nextStatus == DownloadStatus.downloadingAudio)
+                    ? (0.70 + progress.progress * 0.25).clamp(0.70, 0.95)
+                    : (progress.progress * 0.70).clamp(0.0, 0.70);
+                mappedProgress = current.progress > rawBand
+                    ? current.progress
+                    : rawBand.toDouble();
+              } else {
+                final clamped = progress.progress.clamp(0.0, 0.99).toDouble();
+                mappedProgress =
+                    current.progress > clamped ? current.progress : clamped;
+              }
+
+              final nextSpeed = isMerging ? 0.0 : (progress.speed ?? current.speed);
+              final nextEta = isMerging ? 0 : (progress.eta ?? current.eta);
               // Skip copyWith allocation if nothing visible changed.
-              if (current.progress != progress.progress ||
+              if (current.progress != mappedProgress ||
                   current.speed != nextSpeed ||
                   current.eta != nextEta ||
                   current.status != nextStatus) {
                 _activeDownloads[idx] = current.copyWith(
-                  progress: progress.progress,
+                  progress: mappedProgress,
                   speed: nextSpeed,
                   eta: nextEta,
                   status: nextStatus,

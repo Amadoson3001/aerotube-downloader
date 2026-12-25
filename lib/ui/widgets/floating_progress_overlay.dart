@@ -6,6 +6,7 @@ import '../../core/theme/app_motion.dart';
 import '../../core/theme/tokens/colors.dart';
 import '../../core/theme/tokens/radius.dart';
 import '../../core/theme/tokens/typography.dart';
+import '../../models/download_item.dart';
 import '../../providers/download_provider.dart';
 import '../../providers/tool_update_provider.dart';
 import '../../services/core/logging_service.dart';
@@ -180,12 +181,16 @@ class _DownloadRowSnapshot {
     required this.progress,
     required this.speed,
     required this.eta,
+    required this.status,
+    required this.audioOnly,
   });
 
   final String title;
   final double progress;
   final double speed;
   final int eta;
+  final DownloadStatus status;
+  final bool audioOnly;
 
   @override
   bool operator ==(Object other) =>
@@ -194,10 +199,13 @@ class _DownloadRowSnapshot {
           title == other.title &&
           progress == other.progress &&
           speed == other.speed &&
-          eta == other.eta;
+          eta == other.eta &&
+          status == other.status &&
+          audioOnly == other.audioOnly;
 
   @override
-  int get hashCode => Object.hash(title, progress, speed, eta);
+  int get hashCode =>
+      Object.hash(title, progress, speed, eta, status, audioOnly);
 }
 
 @immutable
@@ -440,12 +448,15 @@ class _MobileDownloadRow extends StatelessWidget {
           progress: item.progress,
           speed: item.speed,
           eta: item.eta,
+          status: item.status,
+          audioOnly: item.audioOnly,
         );
       },
       shouldRebuild: (prev, next) => prev != next,
       builder: (context, snap, _) {
         if (snap == null) return const SizedBox.shrink();
         final theme = Theme.of(context);
+        final isMerging = snap.status == DownloadStatus.merging;
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: Column(
@@ -465,7 +476,7 @@ class _MobileDownloadRow extends StatelessWidget {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: LinearProgressIndicator(
-                    value: snap.progress,
+                    value: isMerging ? null : snap.progress,
                     backgroundColor: theme.colorScheme.onSurface.withValues(
                       alpha: 0.1,
                     ),
@@ -476,7 +487,16 @@ class _MobileDownloadRow extends StatelessWidget {
                   ),
                 ),
               ),
-              if (snap.speed > 0) ...[
+              if (isMerging) ...[
+                const SizedBox(height: 2),
+                Text(
+                  snap.audioOnly ? 'Converting…' : 'Merging…',
+                  style: TextStyle(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
+                    fontSize: 10,
+                  ),
+                ),
+              ] else if (snap.speed > 0) ...[
                 const SizedBox(height: 2),
                 Text(
                   '${_formatSpeed(snap.speed)} • ${_formatEta(snap.eta)}',
@@ -511,12 +531,15 @@ class _DesktopDownloadRow extends StatelessWidget {
           progress: item.progress,
           speed: item.speed,
           eta: item.eta,
+          status: item.status,
+          audioOnly: item.audioOnly,
         );
       },
       shouldRebuild: (prev, next) => prev != next,
       builder: (context, snap, _) {
         if (snap == null) return const SizedBox.shrink();
         final theme = Theme.of(context);
+        final isMerging = snap.status == DownloadStatus.merging;
         return Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: Column(
@@ -536,7 +559,7 @@ class _DesktopDownloadRow extends StatelessWidget {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: LinearProgressIndicator(
-                    value: snap.progress,
+                    value: isMerging ? null : snap.progress,
                     backgroundColor: theme.colorScheme.onSurface.withValues(
                       alpha: 0.1,
                     ),
@@ -547,7 +570,16 @@ class _DesktopDownloadRow extends StatelessWidget {
                   ),
                 ),
               ),
-              if (snap.speed > 0) ...[
+              if (isMerging) ...[
+                const SizedBox(height: 2),
+                Text(
+                  snap.audioOnly ? 'Converting…' : 'Merging…',
+                  style: TextStyle(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
+                    fontSize: 10,
+                  ),
+                ),
+              ] else if (snap.speed > 0) ...[
                 const SizedBox(height: 2),
                 Text(
                   '${_formatSpeed(snap.speed)} • ${_formatEta(snap.eta)}',

@@ -418,7 +418,7 @@ class _DownloadItemCardState extends State<DownloadItemCard>
               const SizedBox(width: AeroSpace.sm),
               Text(
                 isMerging
-                    ? 'Merging'
+                    ? (item.audioOnly ? 'Converting' : 'Merging')
                     : isFailed
                     ? 'Failed'
                     : '${(item.progress.clamp(0.0, 1.0) * 100).toInt()}%',
@@ -559,7 +559,10 @@ class _DownloadItemCardState extends State<DownloadItemCard>
 
     if (isMerging) {
       return Text(
-        item.statusText ?? 'Merging video & audio...',
+        item.statusText ??
+            (item.audioOnly
+                ? 'Converting audio...'
+                : 'Merging video & audio...'),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: AeroText.caption.copyWith(
@@ -581,13 +584,47 @@ class _DownloadItemCardState extends State<DownloadItemCard>
       );
     }
 
-    // Active downloading: format · speed · eta left
+    if (item.status == DownloadStatus.queued) {
+      return Text(
+        '$format · Queued',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: AeroText.caption.withTabularFigures().copyWith(
+          color: aero.onSurfaceMuted,
+          fontWeight: FontWeight.w500,
+        ),
+      );
+    }
+
+    if (item.status == DownloadStatus.pending) {
+      return Text(
+        '$format · Preparing...',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: AeroText.caption.withTabularFigures().copyWith(
+          color: aero.onSurfaceMuted,
+          fontWeight: FontWeight.w500,
+        ),
+      );
+    }
+
+    // Active downloading: format · [Audio] · speed · eta left (or phase label)
     final parts = <String>[format];
+    if (item.status == DownloadStatus.downloadingAudio && !item.audioOnly) {
+      parts.add('Audio');
+    }
     final speed = _formatSpeed(item);
     if (speed.isNotEmpty) parts.add(speed);
 
     final etaLeft = _formatEta(item);
     if (etaLeft.isNotEmpty) parts.add(etaLeft);
+
+    if (speed.isEmpty && etaLeft.isEmpty) {
+      final phaseText = item.statusText?.trim() ?? '';
+      if (phaseText.isNotEmpty && !phaseText.contains('%')) {
+        parts.add(phaseText);
+      }
+    }
 
     return Text(
       parts.join(' · '),
@@ -856,17 +893,38 @@ class _DownloadItemCardState extends State<DownloadItemCard>
   // ==========================================
   String _formatFormat(DownloadItem item) {
     if (item.audioOnly) {
-      return item.audioQuality ?? 'MP3';
+      final q = item.audioQuality?.trim() ?? '';
+      if (q.isEmpty || q == '0' || q.toLowerCase() == 'best') {
+        return 'M4A';
+      }
+      if (int.tryParse(q) != null) {
+        return '${q}k M4A';
+      }
+      return q;
     }
-    final res = item.videoQuality;
+    String container = 'MP4';
+    final explicit = item.mergeOutputFormat?.trim().toLowerCase() ?? '';
+    if (explicit == 'mp4' || explicit == 'mkv' || explicit == 'webm') {
+      container = explicit.toUpperCase();
+    } else if (item.savePath != null && item.savePath!.isNotEmpty) {
+      final lowerPath = item.savePath!.toLowerCase();
+      if (lowerPath.endsWith('.mkv')) {
+        container = 'MKV';
+      } else if (lowerPath.endsWith('.webm')) {
+        container = 'WEBM';
+      }
+    }
+    final res = item.videoQuality?.trim();
     if (res != null && res.isNotEmpty) {
-      if (res.toLowerCase().contains('mp4') ||
-          res.toLowerCase().contains('mkv')) {
+      final lowerRes = res.toLowerCase();
+      if (lowerRes.contains('mp4') ||
+          lowerRes.contains('mkv') ||
+          lowerRes.contains('webm')) {
         return res;
       }
-      return '$res MP4';
+      return '$res $container';
     }
-    return '1080p MP4';
+    return container;
   }
 
   String _formatSpeed(DownloadItem item) {

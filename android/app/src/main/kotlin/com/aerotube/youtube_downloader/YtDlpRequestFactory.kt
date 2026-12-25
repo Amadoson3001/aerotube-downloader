@@ -394,7 +394,7 @@ object YtDlpRequestFactory {
         return when {
             lower.contains("[merger]") || lower.contains("merging formats") -> "Merging video & audio..."
             lower.contains("[extractaudio]") -> "Converting audio..."
-            lower.contains("[embedthumbnail]") || lower.contains("writing thumbnail") -> "Embedding thumbnail..."
+            lower.contains("[embedthumbnail]") -> "Embedding thumbnail..."
             lower.contains("[metadata]") -> "Writing metadata..."
             line.contains("[#") && (line.contains("DL:") || line.contains("%)")) -> {
                 val dl = aria2cDlRegex.find(line)?.groupValues?.getOrNull(1)

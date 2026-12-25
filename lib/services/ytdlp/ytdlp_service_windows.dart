@@ -80,9 +80,45 @@ class YtdlpService implements YtdlpToolService {
     caseSensitive: false,
   );
   static final RegExp _aria2cEtaPartRegex = RegExp(
-    r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?',
+    r'^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$',
     caseSensitive: false,
   );
+  static final RegExp _passKeepSuffixRegex = RegExp(
+    r'\s*\(pass\s+-k\s+to\s+keep\)\s*$',
+    caseSensitive: false,
+  );
+  static final RegExp _deletingPrefixRegex = RegExp(
+    r'^deleting original file\s+',
+    caseSensitive: false,
+  );
+  static const List<String> _nonMediaExtensions = [
+    '.info.json',
+    '.annotations.xml',
+    '.live_chat.json',
+    '.description',
+    '.webp',
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.gif',
+    '.bmp',
+    '.vtt',
+    '.srt',
+    '.ass',
+    '.ssa',
+    '.ttml',
+    '.lrc',
+    '.srv1',
+    '.srv2',
+    '.srv3',
+    '.json3',
+  ];
+  static const List<String> _tempSuffixes = [
+    '.part',
+    '.temp',
+    '.ytdl',
+    '.aria2',
+  ];
 
   static const String _ejsCachePluginSource = '''import os
 import sys
@@ -1915,15 +1951,56 @@ _prune_challenge_cache()
     r'ETA\s+(?:(\d+):)?(\d+):(\d+)',
   );
 
+  static bool _isNonMediaLine(String lower) {
+    var cleaned = lower.trim();
+    final destIdx = cleaned.indexOf('destination:');
+    if (destIdx >= 0) {
+      cleaned = cleaned.substring(destIdx + 'destination:'.length).trim();
+    } else {
+      final alreadyIdx = cleaned.indexOf('has already been downloaded');
+      if (alreadyIdx >= 0 && cleaned.contains('[download]')) {
+        final dlIdx = cleaned.indexOf('[download]');
+        cleaned = cleaned
+            .substring(dlIdx + '[download]'.length, alreadyIdx)
+            .trim();
+      }
+    }
+    cleaned = cleaned
+        .replaceFirst(_deletingPrefixRegex, '')
+        .replaceFirst(_passKeepSuffixRegex, '')
+        .trim();
+    while (cleaned.startsWith('"') || cleaned.startsWith("'")) {
+      cleaned = cleaned.substring(1);
+    }
+    while (cleaned.endsWith('"') || cleaned.endsWith("'")) {
+      cleaned = cleaned.substring(0, cleaned.length - 1);
+    }
+    var stripped = true;
+    while (stripped) {
+      stripped = false;
+      for (final suffix in _tempSuffixes) {
+        if (cleaned.endsWith(suffix)) {
+          cleaned = cleaned.substring(0, cleaned.length - suffix.length);
+          stripped = true;
+        }
+      }
+    }
+    return _nonMediaExtensions.any(cleaned.endsWith);
+  }
+
   /// Parse progress from yt-dlp output line.
   /// [audioOnly] disambiguates `.webm` destinations (Opus audio vs VP9 video).
+  /// [hasStartedDownload] prevents `before_dl` ffmpeg/deletion lines (such as
+  /// thumbnail conversion) from prematurely transitioning to `merging`.
   static DownloadProgress? parseProgress(
     String line, {
     bool audioOnly = false,
+    bool hasStartedDownload = true,
   }) {
     final lowerLine = line.toLowerCase();
 
     if (line.contains('[download] Destination:')) {
+      if (_isNonMediaLine(lowerLine)) return null;
       // M4: audio containers first. `.webm` is ambiguous — Opus audio and
       // VP9 video both use it — so honor [audioOnly] when present.
       if (audioOnly ||
@@ -1944,7 +2021,14 @@ _prune_challenge_cache()
       }
       if (lowerLine.contains('.mp4') ||
           lowerLine.contains('.mkv') ||
-          lowerLine.contains('.webm')) {
+          lowerLine.contains('.webm') ||
+          lowerLine.contains('.m4v') ||
+          lowerLine.contains('.mov') ||
+          lowerLine.contains('.ts') ||
+          lowerLine.contains('.flv') ||
+          lowerLine.contains('.3gp') ||
+          lowerLine.contains('.avi') ||
+          !_isNonMediaLine(lowerLine)) {
         return DownloadProgress(
           progress: 0,
           speed: 0,
@@ -1954,21 +2038,36 @@ _prune_challenge_cache()
       }
     }
 
-    if (line.contains('[download] 100%') ||
-        line.contains('has already been downloaded')) {
+    if (line.contains('has already been downloaded')) {
+      if (_isNonMediaLine(lowerLine)) return null;
+      return DownloadProgress(progress: 1.0, eta: 0);
+    }
+
+    if (line.contains('[download] 100%')) {
       return DownloadProgress(progress: 1.0, eta: 0);
     }
 
     final progressMatch = _progressPercentRegex.firstMatch(line);
 
     if (progressMatch == null) {
-      if (lowerLine.contains('[merger]') ||
-          lowerLine.contains('[ffmpeg]') ||
+      final isExplicitPostProcess =
+          lowerLine.contains('[merger]') ||
           lowerLine.contains('[extractaudio]') ||
           lowerLine.contains('[metadata]') ||
           lowerLine.contains('[embedthumbnail]') ||
-          lowerLine.contains('merging formats into') ||
-          lowerLine.contains('deleting original file')) {
+          lowerLine.contains('merging formats into');
+      final isMediaPostProcess =
+          hasStartedDownload &&
+          (lowerLine.contains('[ffmpeg]') ||
+              lowerLine.contains('[embedsubtitle]') ||
+              lowerLine.contains('[videoremuxer]') ||
+              lowerLine.contains('[videoconvertor]') ||
+              lowerLine.contains('[fixup') ||
+              lowerLine.contains('[modifychapters]') ||
+              lowerLine.contains('[sponsorblock]') ||
+              (lowerLine.contains('deleting original file') &&
+                  !_isNonMediaLine(lowerLine)));
+      if (isExplicitPostProcess || isMediaPostProcess) {
         return DownloadProgress(
           progress: 0.97,
           speed: 0,
@@ -1995,15 +2094,24 @@ _prune_challenge_cache()
                 };
           }
           int? ariaEta;
-          final etaRaw = ariaMatch.group(4);
+          final etaRaw = ariaMatch.group(4)?.trim();
           if (etaRaw != null && etaRaw.isNotEmpty) {
             final etaParts = _aria2cEtaPartRegex.firstMatch(etaRaw);
             if (etaParts != null) {
-              final h = int.tryParse(etaParts.group(1) ?? '0') ?? 0;
-              final m = int.tryParse(etaParts.group(2) ?? '0') ?? 0;
-              final s = int.tryParse(etaParts.group(3) ?? '0') ?? 0;
-              final total = h * 3600 + m * 60 + s;
-              if (total > 0 || etaRaw.contains('0s')) ariaEta = total;
+              final dStr = etaParts.group(1) ?? '';
+              final hStr = etaParts.group(2) ?? '';
+              final mStr = etaParts.group(3) ?? '';
+              final sStr = etaParts.group(4) ?? '';
+              if (dStr.isNotEmpty ||
+                  hStr.isNotEmpty ||
+                  mStr.isNotEmpty ||
+                  sStr.isNotEmpty) {
+                final d = int.tryParse(dStr) ?? 0;
+                final h = int.tryParse(hStr) ?? 0;
+                final m = int.tryParse(mStr) ?? 0;
+                final s = int.tryParse(sStr) ?? 0;
+                ariaEta = d * 86400 + h * 3600 + m * 60 + s;
+              }
             }
           }
           return DownloadProgress(

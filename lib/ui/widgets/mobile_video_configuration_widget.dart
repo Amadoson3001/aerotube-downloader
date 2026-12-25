@@ -365,19 +365,23 @@ class _MobileVideoConfigurationWidgetState
     final videoId = video.id;
     final videoUrl = video.url;
 
-    return Selector<MobileDownloadProvider, (String, DownloadStatus, double)?>(
+    return Selector<
+      MobileDownloadProvider,
+      (String, DownloadStatus, double, bool)?
+    >(
       selector: (_, p) {
         for (final item in p.activeDownloads) {
           if (item.id == videoId ||
               item.id.startsWith('${videoId}_') ||
               item.url == videoUrl) {
-            return (item.id, item.status, item.progress);
+            return (item.id, item.status, item.progress, item.audioOnly);
           }
         }
         return null;
       },
       builder: (context, snapshot, _) {
         final DownloadStatus? status = snapshot?.$2;
+        final bool isAudioOnly = snapshot?.$4 ?? false;
         final bool isPreparing =
             status == DownloadStatus.queued || status == DownloadStatus.pending;
         final bool isDownloading =
@@ -402,7 +406,10 @@ class _MobileVideoConfigurationWidgetState
             children: [
               // Live Progress Line while downloading
               if (isDownloading) ...[
-                AeroProgress(value: progress),
+                AeroProgress(
+                  value: status == DownloadStatus.merging ? null : progress,
+                  color: status == DownloadStatus.merging ? aero.info : null,
+                ),
                 const SizedBox(height: AeroSpace.sm),
               ],
 
@@ -454,7 +461,7 @@ class _MobileVideoConfigurationWidgetState
                               : 'Preparing...')
                         : isDownloading
                         ? (status == DownloadStatus.merging
-                              ? 'Merging · ${(progress * 100).toInt()}%'
+                              ? (isAudioOnly ? 'Converting…' : 'Merging…')
                               : 'Downloading · ${(progress * 100).toInt()}%')
                         : 'Download$sizeLabel',
                     onPressed: (isDownloading || isPreparing)

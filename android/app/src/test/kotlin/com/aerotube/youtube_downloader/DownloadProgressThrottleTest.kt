@@ -1,5 +1,6 @@
 package com.aerotube.youtube_downloader
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -222,6 +223,47 @@ class DownloadProgressThrottleTest {
             emissions++
         }
         assertTrue(emissions == 3)
+    }
+
+    @Test
+    fun forceEmitBypassesThrottle() {
+        assertTrue(
+            shouldEmitProgressNotification(
+                lastProgress = 0.50f,
+                lastTimeMs = 10_000L,
+                progress = 0.501f,
+                nowMs = 10_050L,
+                forceEmit = true,
+            )
+        )
+    }
+
+    @Test
+    fun formatSingleNotificationContentOmitsOrAppendsPercentAppropriately() {
+        assertEquals(
+            "Merging video & audio...",
+            formatSingleNotificationContent(
+                statusText = "Merging video & audio...",
+                progress = 0.95f,
+                isIndeterminate = true,
+            )
+        )
+        assertEquals(
+            "Downloading · 1.7MiB/s · ETA 40s • 48%",
+            formatSingleNotificationContent(
+                statusText = "Downloading · 1.7MiB/s · ETA 40s",
+                progress = 0.483f,
+                isIndeterminate = false,
+            )
+        )
+        assertEquals(
+            "Downloading 48%",
+            formatSingleNotificationContent(
+                statusText = "Downloading 48%",
+                progress = 0.483f,
+                isIndeterminate = false,
+            )
+        )
     }
 
     private fun assertEqualsOne(value: Int) {

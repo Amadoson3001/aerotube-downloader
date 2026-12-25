@@ -726,7 +726,14 @@ class _VideoConfigurationWidgetState extends State<VideoConfigurationWidget> {
         children: [
           // Live Progress Bar when downloading
           if (isDownloading) ...[
-            AeroProgress(value: progress),
+            AeroProgress(
+              value: activeItem.status == DownloadStatus.merging
+                  ? null
+                  : progress,
+              color: activeItem.status == DownloadStatus.merging
+                  ? aero.info
+                  : null,
+            ),
             const SizedBox(height: AeroSpace.md),
           ],
 
@@ -812,7 +819,11 @@ class _VideoConfigurationWidgetState extends State<VideoConfigurationWidget> {
                     isLoading: isPreparing,
                     icon: const Icon(Symbols.download_rounded, size: 18),
                     text: isDownloading
-                        ? '${(progress * 100).toInt()}%'
+                        ? (activeItem.status == DownloadStatus.merging
+                              ? (provider.audioOnly
+                                    ? 'Converting…'
+                                    : 'Merging…')
+                              : '${(progress * 100).toInt()}%')
                         : 'Download',
                     onPressed: (isDownloading || isPreparing)
                         ? null

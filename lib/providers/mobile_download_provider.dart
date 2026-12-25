@@ -48,6 +48,7 @@ class MobileDownloadProvider extends ChangeNotifier
   Box<DownloadItem>? _activeBox;
 
   final Set<String> _currentlyProcessingIds = {};
+  final Set<String> _hasSeenMediaProgress = {};
 
   // Precompiled regexes — eliminates 5+ RegExp compilations per native progress tick.
   static final RegExp _speedBytesRegex = RegExp(
@@ -61,6 +62,49 @@ class MobileDownloadProvider extends ChangeNotifier
   static final RegExp _aria2LineRegex = RegExp(
     r'\[#[0-9a-fA-F]{6}\s+([^\s(]+)\((\d+(?:\.\d+)?)%\)(?:.*?DL:(\S+))?(?:.*?ETA:([^\s\]]+))?',
   );
+  static final RegExp _aria2EtaPartRegex = RegExp(
+    r'^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$',
+    caseSensitive: false,
+  );
+  static final RegExp _ytdlpEtaPartsRegex = RegExp(
+    r'ETA\s+(?:(\d+):)?(\d+):(\d+)',
+  );
+  static final RegExp _passKeepSuffixRegex = RegExp(
+    r'\s*\(pass\s+-k\s+to\s+keep\)\s*$',
+    caseSensitive: false,
+  );
+  static final RegExp _deletingPrefixRegex = RegExp(
+    r'^deleting original file\s+',
+    caseSensitive: false,
+  );
+  static const List<String> _nonMediaExtensions = [
+    '.info.json',
+    '.annotations.xml',
+    '.live_chat.json',
+    '.description',
+    '.webp',
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.gif',
+    '.bmp',
+    '.vtt',
+    '.srt',
+    '.ass',
+    '.ssa',
+    '.ttml',
+    '.lrc',
+    '.srv1',
+    '.srv2',
+    '.srv3',
+    '.json3',
+  ];
+  static const List<String> _tempSuffixes = [
+    '.part',
+    '.temp',
+    '.ytdl',
+    '.aria2',
+  ];
   static final RegExp _percentRegex = RegExp(r'(\d+\.?\d*)%');
   static final RegExp _sizeRegex = RegExp(r'of\s+([0-9.]+\s*[KMG]i?B)');
   static final RegExp _speedTextRegex = RegExp(r'at\s+([0-9.]+\s*[KMG]?i?B/s)');
@@ -1189,7 +1233,10 @@ class MobileDownloadProvider extends ChangeNotifier
         final latestIndex = _indexOfDownload(item.id);
         if (latestIndex != -1 &&
             !_isTerminalStatus(_downloads[latestIndex].status) &&
-            _downloads[latestIndex].status != DownloadStatus.paused) {
+            _downloads[latestIndex].status != DownloadStatus.paused &&
+            _downloads[latestIndex].progress == 0.0 &&
+            (_downloads[latestIndex].statusText == null ||
+                _downloads[latestIndex].statusText == 'Preparing download...')) {
           _downloads[latestIndex] = _downloads[latestIndex].copyWith(
             statusText: 'Download started...',
           );
@@ -1226,6 +1273,20 @@ class MobileDownloadProvider extends ChangeNotifier
     }
   }
 
+  @visibleForTesting
+  void seedDownloadForTest(DownloadItem item) {
+    _downloads.add(item);
+    _markDownloadsDirty();
+  }
+
+  @visibleForTesting
+  void handleNativeDownloadEventForTest(Map<String, dynamic> event) =>
+      _handleNativeDownloadEvent(event);
+
+  @visibleForTesting
+  Future<bool> hasPartialFilesForTest(String dirPath) =>
+      _hasPartialFiles(dirPath);
+
   void _handleNativeDownloadEvent(Map<String, dynamic> event) {
     final type = (event['event'] ?? '').toString();
     final processId = (event['process_id'] ?? '').toString();
@@ -1254,11 +1315,107 @@ class MobileDownloadProvider extends ChangeNotifier
         return;
       }
 
+      // Canonical path: native DownloadProgressTracker already computed phase,
+      // overall dual-stream progress, speed, ETA, and statusText — and already
+      // updated DownloadService directly in Kotlin.
+      final canonicalPhase = event['phase'];
+      final canonicalOverall = event['overall_progress'];
+      if (canonicalPhase is String && canonicalOverall is num) {
+        final isPreparing = canonicalPhase == 'preparing';
+        final nextStatus = switch (canonicalPhase) {
+          'preparing' =>
+            item.audioOnly
+                ? DownloadStatus.downloadingAudio
+                : DownloadStatus.downloadingVideo,
+          'downloading_video' => DownloadStatus.downloadingVideo,
+          'downloading_audio' => DownloadStatus.downloadingAudio,
+          'merging' => DownloadStatus.merging,
+          _ => item.status,
+        };
+        if (canonicalPhase == 'downloading_video' ||
+            canonicalPhase == 'downloading_audio') {
+          _hasSeenMediaProgress.add(downloadId);
+        }
+        final rawOverall = canonicalOverall.toDouble().clamp(0.0, 0.99);
+        final isRestarting = (item.statusText ?? '').contains('Restarting');
+        final parsedProgress = isPreparing && item.progress == 0.0
+            ? 0.0
+            : (isRestarting ? rawOverall : max(item.progress, rawOverall))
+                  .clamp(0.0, 0.99);
+        final parsedSpeed = (nextStatus == DownloadStatus.merging || isPreparing)
+            ? 0.0
+            : ((event['speed_bytes'] as num?)?.toDouble() ?? item.speed);
+        final rawEta = (event['eta'] as num?)?.toInt() ?? -1;
+        final parsedEta = (nextStatus == DownloadStatus.merging || isPreparing)
+            ? 0
+            : (rawEta >= 0 ? rawEta : item.eta);
+        final rawStatusText = event['status_text'];
+        final readableStatus =
+            (rawStatusText is String && rawStatusText.trim().isNotEmpty)
+            ? rawStatusText.trim()
+            : (item.statusText ?? '');
+        final statusChanged = nextStatus != item.status;
+
+        _downloads[index] = item.copyWith(
+          progress: parsedProgress,
+          speed: parsedSpeed,
+          eta: parsedEta,
+          status: nextStatus,
+          statusText: readableStatus,
+        );
+        if (_isTerminalStatus(nextStatus)) {
+          _markStatusDirty();
+        } else {
+          _markActiveOnlyDirty();
+        }
+        if (statusChanged) {
+          unawaited(_saveActiveDownloads());
+        }
+        final controller = _progressControllers[downloadId];
+        if (controller != null && !controller.isClosed) {
+          controller.add(_downloads[index].progress);
+        }
+        if (statusChanged) {
+          _flushPendingProgressNotify();
+        } else {
+          _throttledProgressNotify();
+        }
+        return;
+      }
+
+      // Fallback path for legacy / synthetic events without canonical fields.
       final rawProgress = (event['progress'] as num?)?.toDouble() ?? -1.0;
-      final eta = (event['eta'] as num?)?.toInt() ?? item.eta;
       final line = (event['line'] ?? '').toString();
       final lowerLine = line.toLowerCase();
-      final status = _statusFromNativeLine(lowerLine, item);
+
+      if ((lowerLine.contains('destination:') ||
+              lowerLine.contains('has already been downloaded')) &&
+          _isNonMediaPathLine(lowerLine)) {
+        return;
+      }
+
+      final isAria2Line = _aria2LineRegex.hasMatch(line);
+      final isYtdlpPercentLine =
+          lowerLine.contains('[download]') && _percentRegex.hasMatch(line);
+      if (isAria2Line ||
+          isYtdlpPercentLine ||
+          (lowerLine.contains('destination:') &&
+              !_isNonMediaPathLine(lowerLine))) {
+        _hasSeenMediaProgress.add(downloadId);
+      }
+
+      final hasMediaProgress =
+          _hasSeenMediaProgress.contains(downloadId) || item.progress > 0;
+      final rawEventEta = (event['eta'] as num?)?.toInt();
+      final extractedEta = _extractEtaSeconds(line);
+      final eta = extractedEta ??
+          ((rawEventEta != null && rawEventEta >= 0) ? rawEventEta : item.eta);
+      final status = _statusFromNativeLine(
+        line,
+        lowerLine,
+        item,
+        hasMediaProgress: hasMediaProgress,
+      );
       var readableStatus = _humanReadableStatus(line, lowerLine, item);
       var nextStatus = status;
 
@@ -1281,8 +1438,8 @@ class MobileDownloadProvider extends ChangeNotifier
       final isSecondStream =
           isDualStream &&
           rawProgress >= 0 &&
-          (prevNative >= 0.95 || item.progress >= 0.68) &&
-          nativeProgress < 0.85 &&
+          prevNative >= 0.95 &&
+          nativeProgress < 0.50 &&
           nextStatus != DownloadStatus.merging;
       if (isSecondStream && nextStatus != DownloadStatus.downloadingAudio) {
         nextStatus = DownloadStatus.downloadingAudio;
@@ -1306,17 +1463,10 @@ class MobileDownloadProvider extends ChangeNotifier
       } else if (isSecondStream) {
         // Map the audio file's 0–100% into the overall 70–95% band.
         parsedProgress = (0.70 + nativeProgress * 0.25).clamp(0.0, 0.95);
-        // Audio stream done → FFmpeg merge runs with no further % lines.
-        // Surface a merge phase so the UI doesn't sit at 95% "downloading".
-        if (nativeProgress >= 0.99 && !item.audioOnly) {
-          nextStatus = DownloadStatus.merging;
-          readableStatus = 'Merging video + audio...';
-          parsedProgress = max(parsedProgress, 0.96);
-        }
       } else if (isDualStream &&
           nextStatus == DownloadStatus.downloadingAudio &&
           item.status == DownloadStatus.downloadingAudio &&
-          item.progress > 0.70) {
+          item.progress >= 0.70) {
         // Already in the audio band — keep mapping.
         parsedProgress = (0.70 + nativeProgress * 0.25).clamp(0.0, 0.95);
         if (nativeProgress >= 0.99 && !item.audioOnly) {
@@ -1326,12 +1476,16 @@ class MobileDownloadProvider extends ChangeNotifier
         }
       } else if (isDualStream &&
           nextStatus != DownloadStatus.downloadingAudio) {
-        // Video half of a dual-stream download fills 0–70%. Mapping it 1:1
-        // shows ~99%, then the audio phase snaps the bar back to 70%.
-        final videoBand = (nativeProgress * 0.70).clamp(0.0, 0.70);
-        parsedProgress = item.progress <= 0.70
-            ? max(item.progress, videoBand)
-            : videoBand;
+        if (rawProgress >= 0) {
+          // Video half of a dual-stream download fills 0–70%. Mapping it 1:1
+          // shows ~99%, then the audio phase snaps the bar back to 70%.
+          final videoBand = (nativeProgress * 0.70).clamp(0.0, 0.70);
+          parsedProgress = item.progress <= 0.70
+              ? max(item.progress, videoBand)
+              : videoBand;
+        } else {
+          parsedProgress = item.progress;
+        }
       } else if (acceptNativeProgress) {
         parsedProgress = nativeProgress;
       } else {
@@ -1391,9 +1545,6 @@ class MobileDownloadProvider extends ChangeNotifier
       if (controller != null && !controller.isClosed) {
         controller.add(_downloads[index].progress);
       }
-      // YtDlpEngine.kt already reports steady-state progress directly to
-      // DownloadService in Kotlin. Forward from Dart only on phase changes
-      // (e.g. entering Merging) to eliminate redundant Binder IPC every second.
       if (statusChanged) {
         _lastFgNotifyAt[downloadId] = DateTime.now();
         unawaited(
@@ -1525,6 +1676,7 @@ class MobileDownloadProvider extends ChangeNotifier
     }
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _hasSeenMediaProgress.remove(downloadId);
     _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
@@ -1659,6 +1811,7 @@ class MobileDownloadProvider extends ChangeNotifier
     }
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _hasSeenMediaProgress.remove(downloadId);
     _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
@@ -1733,6 +1886,7 @@ class MobileDownloadProvider extends ChangeNotifier
 
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _hasSeenMediaProgress.remove(downloadId);
     _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
@@ -1799,6 +1953,7 @@ class MobileDownloadProvider extends ChangeNotifier
     );
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _hasSeenMediaProgress.remove(downloadId);
     _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
@@ -1877,8 +2032,13 @@ class MobileDownloadProvider extends ChangeNotifier
   /// output dir, so both are checked.
   Future<bool> _hasPartialFiles(String dirPath) async {
     if (await _directoryHasPartialFiles(dirPath)) return true;
+    final sameFsTemp = p.join(dirPath, '.aerotube_tmp');
+    if (sameFsTemp != dirPath &&
+        await _directoryHasPartialFiles(sameFsTemp)) {
+      return true;
+    }
     final tempDir = await _tempDownloadDirPath();
-    if (tempDir != null && tempDir != dirPath) {
+    if (tempDir != null && tempDir != dirPath && tempDir != sameFsTemp) {
       if (await _directoryHasPartialFiles(tempDir)) return true;
     }
     return false;
@@ -1894,6 +2054,7 @@ class MobileDownloadProvider extends ChangeNotifier
         if (name.endsWith('.part') ||
             name.endsWith('.ytdl') ||
             name.endsWith('.temp') ||
+            name.endsWith('.aria2') ||
             name.contains('.part-') ||
             name.contains('frag')) {
           return true;
@@ -1948,6 +2109,7 @@ class MobileDownloadProvider extends ChangeNotifier
     _markDownloadsDirty();
     _currentlyProcessingIds.remove(downloadId);
     _lastNativeProgress.remove(downloadId);
+    _hasSeenMediaProgress.remove(downloadId);
     _lastFgNotifyAt.remove(downloadId);
     _progressControllers[downloadId]?.close();
     _progressControllers.remove(downloadId);
@@ -1965,6 +2127,8 @@ class MobileDownloadProvider extends ChangeNotifier
     final oldItem = _downloads[index];
     if (!_isTerminalStatus(oldItem.status)) return;
 
+    _lastNativeProgress.remove(downloadId);
+    _hasSeenMediaProgress.remove(downloadId);
     _downloads[index] = oldItem.copyWith(
       status: DownloadStatus.pending,
       progress: 0.0,
@@ -2099,6 +2263,7 @@ class MobileDownloadProvider extends ChangeNotifier
     _progressControllers.clear();
     _currentlyProcessingIds.clear();
     _lastNativeProgress.clear();
+    _hasSeenMediaProgress.clear();
     _lastFgNotifyAt.clear();
     _downloadIndexById.clear();
     _diskSpaceCache.clear();
@@ -2171,25 +2336,126 @@ class MobileDownloadProvider extends ChangeNotifier
     }
   }
 
-  DownloadStatus _statusFromNativeLine(String lower, DownloadItem item) {
+  bool _isNonMediaPathLine(String lower) {
+    var cleaned = lower.trim();
+    final destIdx = cleaned.indexOf('destination:');
+    if (destIdx >= 0) {
+      cleaned = cleaned.substring(destIdx + 'destination:'.length).trim();
+    } else {
+      final alreadyIdx = cleaned.indexOf('has already been downloaded');
+      if (alreadyIdx >= 0 && cleaned.contains('[download]')) {
+        final dlIdx = cleaned.indexOf('[download]');
+        cleaned = cleaned
+            .substring(dlIdx + '[download]'.length, alreadyIdx)
+            .trim();
+      }
+    }
+    cleaned = cleaned
+        .replaceFirst(_deletingPrefixRegex, '')
+        .replaceFirst(_passKeepSuffixRegex, '')
+        .trim();
+    while (cleaned.startsWith('"') || cleaned.startsWith("'")) {
+      cleaned = cleaned.substring(1);
+    }
+    while (cleaned.endsWith('"') || cleaned.endsWith("'")) {
+      cleaned = cleaned.substring(0, cleaned.length - 1);
+    }
+    var stripped = true;
+    while (stripped) {
+      stripped = false;
+      for (final suffix in _tempSuffixes) {
+        if (cleaned.endsWith(suffix)) {
+          cleaned = cleaned.substring(0, cleaned.length - suffix.length);
+          stripped = true;
+        }
+      }
+    }
+    return _nonMediaExtensions.any(cleaned.endsWith);
+  }
 
-    // Video+audio merge, or audio extract/conversion (all FFmpeg post-process).
-    // Audio-only downloads use --extract-audio, which prints [ExtractAudio] /
-    // [ffmpeg] rather than [Merger] — without this they never left
-    // "downloading" and the user saw no convert/merge phase.
+  int? _extractEtaSeconds(String line) {
+    final ariaMatch = _aria2LineRegex.firstMatch(line);
+    if (ariaMatch != null) {
+      final raw = ariaMatch.group(4)?.trim() ?? '';
+      if (raw.isNotEmpty) {
+        final parts = _aria2EtaPartRegex.firstMatch(raw);
+        if (parts != null) {
+          final dStr = parts.group(1) ?? '';
+          final hStr = parts.group(2) ?? '';
+          final mStr = parts.group(3) ?? '';
+          final sStr = parts.group(4) ?? '';
+          if (dStr.isNotEmpty ||
+              hStr.isNotEmpty ||
+              mStr.isNotEmpty ||
+              sStr.isNotEmpty) {
+            final d = int.tryParse(dStr) ?? 0;
+            final h = int.tryParse(hStr) ?? 0;
+            final m = int.tryParse(mStr) ?? 0;
+            final s = int.tryParse(sStr) ?? 0;
+            return d * 86400 + h * 3600 + m * 60 + s;
+          }
+        }
+      }
+    }
+    final ytMatch = _ytdlpEtaPartsRegex.firstMatch(line);
+    if (ytMatch != null) {
+      final h = int.tryParse(ytMatch.group(1) ?? '0') ?? 0;
+      final m = int.tryParse(ytMatch.group(2) ?? '0') ?? 0;
+      final s = int.tryParse(ytMatch.group(3) ?? '0') ?? 0;
+      return h * 3600 + m * 60 + s;
+    }
+    return null;
+  }
+
+  DownloadStatus _statusFromNativeLine(
+    String line,
+    String lower,
+    DownloadItem item, {
+    required bool hasMediaProgress,
+  }) {
+    // Active download lines (aria2c or yt-dlp) must never remain stuck in merging.
+    if (_aria2LineRegex.hasMatch(line) ||
+        (lower.contains('[download]') && lower.contains('%'))) {
+      if (item.status == DownloadStatus.downloadingAudio ||
+          item.status == DownloadStatus.downloadingVideo) {
+        return item.status;
+      }
+      return item.audioOnly
+          ? DownloadStatus.downloadingAudio
+          : DownloadStatus.downloadingVideo;
+    }
+
+    // Video+audio merge, or audio extract/conversion (post-download FFmpeg).
     if (lower.contains('merging formats') ||
         lower.contains('[merger]') ||
         lower.contains('[extractaudio]') ||
-        lower.contains('[ffmpeg]') ||
         lower.contains('[metadata]') ||
         lower.contains('[embedthumbnail]')) {
       return DownloadStatus.merging;
     }
-    // Deleting the pre-convert original is the last step of extract-audio.
-    if (lower.contains('deleting original file')) {
+    if (hasMediaProgress &&
+        (lower.contains('[ffmpeg]') ||
+            lower.contains('[embedsubtitle]') ||
+            lower.contains('[videoremuxer]') ||
+            lower.contains('[videoconvertor]') ||
+            lower.contains('[fixup') ||
+            lower.contains('[modifychapters]') ||
+            lower.contains('[sponsorblock]'))) {
       return DownloadStatus.merging;
     }
+    // Deleting the pre-convert original is only merging when it is a media file
+    // after media download started — never before_dl thumbnail conversion.
+    if (lower.contains('deleting original file')) {
+      if (!_isNonMediaPathLine(lower) &&
+          (hasMediaProgress || item.status == DownloadStatus.merging)) {
+        return DownloadStatus.merging;
+      }
+      return item.status;
+    }
     if (lower.contains('destination:')) {
+      if (_isNonMediaPathLine(lower)) {
+        return item.status;
+      }
       // Dual-stream: audio track destinations use audio containers.
       // Do NOT treat .webm as audio — video-only Opus/VP9 is also .webm.
       if (item.audioOnly ||
@@ -2240,13 +2506,18 @@ class MobileDownloadProvider extends ChangeNotifier
     if (lower.contains('[metadata]')) {
       return 'Writing metadata...';
     }
-    if (lower.contains('[embedthumbnail]') ||
-        lower.contains('writing thumbnail') ||
-        lower.contains('downloading thumbnail')) {
+    if (lower.contains('[embedthumbnail]')) {
       return 'Embedding thumbnail...';
     }
+    if (lower.contains('writing thumbnail') ||
+        lower.contains('downloading thumbnail') ||
+        lower.contains('[thumbnailsconvertor]')) {
+      return 'Preparing download...';
+    }
     if (lower.contains('deleting original file')) {
-      return 'Finalizing...';
+      return _isNonMediaPathLine(lower)
+          ? 'Preparing download...'
+          : 'Finalizing...';
     }
     if (lower.contains('extracting url') ||
         lower.contains('downloading webpage')) {

@@ -887,34 +887,65 @@ object YtDlpEngine {
             extractorCachePath = extractorCachePath(),
             pluginDirPath = pluginDirPath(),
         )
+        val effectiveFormat = built.options
+            .filterIsInstance<YtDlpArg.Opt>()
+            .find { it.name == "-f" }
+            ?.value ?: ""
+        val initialDualStream = !job.audioOnly && effectiveFormat.contains('+')
+        val hasPostProcessing = (job.ffmpegAvailable && (
+            initialDualStream ||
+                job.audioOnly ||
+                job.embedThumbnail ||
+                job.embedMetadata ||
+                (job.embedSubs && !job.subtitleLanguages.isNullOrEmpty())
+            )) || job.sponsorBlock
+        val tracker = DownloadProgressTracker(
+            initialDualStream = initialDualStream,
+            audioOnly = job.audioOnly,
+            hasPostProcessing = hasPostProcessing,
+        )
         val request = buildRequest(built)
         try {
             YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                val update = tracker.onLine(progress, eta, line)
+                if (!update.shouldEmit) return@execute
+
                 val now = android.os.SystemClock.elapsedRealtime()
                 val prevMs = lastProgressEmitMs[processId] ?: 0L
                 val prevVal = lastProgressValue[processId] ?: -1f
-                val significantDelta = kotlin.math.abs(progress - prevVal) >= 2.0f
-                val isTerminalProgress = progress >= 99.9f
-                if (now - prevMs >= PROGRESS_COALESCE_MS || significantDelta || isTerminalProgress) {
+                val overallPct = update.overallProgress * 100f
+                val significantDelta = kotlin.math.abs(overallPct - prevVal) >= 1.5f
+                val isTerminalProgress = overallPct >= 99.0f
+                if (update.isPhaseTransition ||
+                    now - prevMs >= PROGRESS_COALESCE_MS ||
+                    significantDelta ||
+                    isTerminalProgress
+                ) {
                     lastProgressEmitMs[processId] = now
-                    lastProgressValue[processId] = progress
+                    lastProgressValue[processId] = overallPct
                     DownloadEventBus.emit(
                         mapOf(
                             "event" to "progress",
                             "process_id" to processId,
-                            "progress" to progress,
-                            "eta" to eta,
+                            "progress" to (if (update.streamProgress >= 0f) update.streamProgress * 100f else progress),
+                            "overall_progress" to update.overallProgress.toDouble(),
+                            "phase" to update.phase.wireName,
+                            "speed_bytes" to update.speedBytesPerSec,
+                            "eta" to update.etaSeconds,
+                            "status_text" to update.statusText,
+                            "is_indeterminate" to update.isIndeterminate,
+                            "stream_index" to update.streamIndex,
+                            "stream_count" to update.expectedStreams,
                             "line" to line,
                             "output_path" to job.outputPath
                         )
                     )
-                    // youtubedl-android reports 0..100. DownloadService expects 0..1;
-                    // passing the raw value clamps to 100% at the first percent.
-                    val fraction = (progress / 100f).coerceIn(0f, 1f)
                     DownloadService.instance?.reportProgress(
                         processId,
-                        fraction,
-                        YtDlpRequestFactory.formatNotificationStatus(line),
+                        update.overallProgress,
+                        update.statusText,
+                        isIndeterminate = update.isIndeterminate,
+                        forceEmit = update.isPhaseTransition,
                     )
                 }
             }
@@ -924,6 +955,8 @@ object YtDlpEngine {
                 (isDownloadRetryable(msg) || (job.aria2cAvailable && isAria2cRetryable(msg)))
             ) {
                 Log.w(TAG, "Download failed ($msg), retrying with web/tv/mweb native HTTP (aria2c=false)")
+                lastProgressEmitMs.remove(processId)
+                lastProgressValue.remove(processId)
                 executeDownload(job.copy(aria2cAvailable = false), processId, PlayerClient.Fallback)
             } else {
                 throw execError

@@ -802,4 +802,20 @@ class YtDlpRequestFactoryTest {
         )
         assertEquals(null, YtDlpRequestFactory.formatNotificationStatus("random debug output"))
     }
+
+    @Test
+    fun formatNotificationStatusIgnoresWritingThumbnailAndFormatsEmbedThumbnail() {
+        assertEquals(
+            null,
+            YtDlpRequestFactory.formatNotificationStatus(
+                "[info] Writing video thumbnail 41 to: /tmp/foo.webp"
+            ),
+        )
+        assertEquals(
+            "Embedding thumbnail...",
+            YtDlpRequestFactory.formatNotificationStatus(
+                "[EmbedThumbnail] ffmpeg: Adding thumbnail to \"/tmp/foo.mp4\""
+            ),
+        )
+    }
 }

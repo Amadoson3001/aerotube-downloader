@@ -176,12 +176,19 @@ class _TrayContent extends StatelessWidget {
     }
   }
 
-  String _formatSubtitle() {
-    final speed = item.speed > 0
-        ? '${(item.speed / (1024 * 1024)).toStringAsFixed(1)} MB/s'
-        : null;
-    final percent = (item.progress * 100).clamp(0, 100).toInt();
+  String _formatSpeed() {
+    final speed = item.speed;
+    if (speed <= 0) return '';
+    if (speed < 1024) return '${speed.toStringAsFixed(0)} B/s';
+    if (speed < 1024 * 1024) return '${(speed / 1024).toStringAsFixed(1)} KB/s';
+    if (speed < 1024 * 1024 * 1024) {
+      return '${(speed / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    return '${(speed / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB/s';
+  }
 
+  String _formatSubtitle() {
+    final percent = (item.progress * 100).clamp(0, 100).toInt();
     final parts = <String>[];
     if (item.audioOnly) {
       parts.add('Audio');
@@ -189,14 +196,28 @@ class _TrayContent extends StatelessWidget {
       parts.add(item.videoQuality!);
     }
 
+    if (item.status == DownloadStatus.merging) {
+      parts.add(item.audioOnly ? 'Converting…' : 'Merging…');
+      return parts.join(' · ');
+    }
+    if (item.status == DownloadStatus.queued) {
+      parts.add('Queued');
+      return parts.join(' · ');
+    }
+    if (item.status == DownloadStatus.pending) {
+      parts.add('Preparing…');
+      return parts.join(' · ');
+    }
     if (item.status == DownloadStatus.paused) {
       parts.add('Paused');
-    } else if (item.status == DownloadStatus.merging) {
-      parts.add('Merging');
-    } else if (speed != null) {
-      parts.add(speed);
+      if (percent > 0) parts.add('$percent%');
+      return parts.join(' · ');
     }
 
+    final speed = _formatSpeed();
+    if (speed.isNotEmpty) {
+      parts.add(speed);
+    }
     parts.add('$percent%');
     return parts.join(' · ');
   }
@@ -205,10 +226,16 @@ class _TrayContent extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.aero;
     final isPaused = item.status == DownloadStatus.paused;
+    final isMerging = item.status == DownloadStatus.merging;
     final isQueued =
         item.status == DownloadStatus.queued ||
         item.status == DownloadStatus.pending;
     final iconSwapDuration = appMotionDuration(context, AppMotion.short);
+    final accentColor = isPaused
+        ? colors.warning
+        : isMerging
+        ? colors.info
+        : colors.primary;
 
     return Material(
       color: colors.surface1,
@@ -231,11 +258,13 @@ class _TrayContent extends StatelessWidget {
               // Keep determinate 0.0 for paused/queued items so idle queues
               // don't spin a continuous 60/120fps indeterminate shimmer.
               AeroProgress(
-                value: (isPaused || isQueued)
+                value: isMerging
+                    ? null
+                    : (isPaused || isQueued)
                     ? item.progress
                     : (item.progress > 0 ? item.progress : null),
                 height: 2.0,
-                color: isPaused ? colors.warning : colors.primary,
+                color: accentColor,
                 backgroundColor: colors.surface3.withValues(alpha: 0.3),
               ),
               ConstrainedBox(
@@ -251,9 +280,11 @@ class _TrayContent extends StatelessWidget {
                       Icon(
                         isPaused
                             ? Symbols.pause_circle_filled_rounded
+                            : isMerging
+                            ? Symbols.sync_rounded
                             : Symbols.downloading_rounded,
                         size: 22,
-                        color: isPaused ? colors.warning : colors.primary,
+                        color: accentColor,
                       ),
                       const SizedBox(width: 12),
                       // Title and status line
@@ -285,36 +316,37 @@ class _TrayContent extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      // Pause / Resume toggle button
-                      IconButton(
-                        iconSize: 20,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 32,
-                          minHeight: 32,
-                        ),
-                        tooltip: isPaused ? 'Resume' : 'Pause',
-                        icon: AnimatedSwitcher(
-                          duration: iconSwapDuration,
-                          transitionBuilder: (child, animation) =>
-                              ScaleTransition(
-                                scale: animation,
-                                child: FadeTransition(
-                                  opacity: animation,
-                                  child: child,
-                                ),
-                              ),
-                          child: Icon(
-                            isPaused
-                                ? Symbols.play_arrow_rounded
-                                : Symbols.pause_rounded,
-                            key: ValueKey(isPaused),
-                            color: colors.onSurfaceMuted,
+                      // Pause / Resume toggle button (hidden while merging/converting)
+                      if (!isMerging)
+                        IconButton(
+                          iconSize: 20,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 32,
+                            minHeight: 32,
                           ),
+                          tooltip: isPaused ? 'Resume' : 'Pause',
+                          icon: AnimatedSwitcher(
+                            duration: iconSwapDuration,
+                            transitionBuilder: (child, animation) =>
+                                ScaleTransition(
+                                  scale: animation,
+                                  child: FadeTransition(
+                                    opacity: animation,
+                                    child: child,
+                                  ),
+                                ),
+                            child: Icon(
+                              isPaused
+                                  ? Symbols.play_arrow_rounded
+                                  : Symbols.pause_rounded,
+                              key: ValueKey(isPaused),
+                              color: colors.onSurfaceMuted,
+                            ),
+                          ),
+                          onPressed: () =>
+                              isPaused ? _resume(context) : _pause(context),
                         ),
-                        onPressed: () =>
-                            isPaused ? _resume(context) : _pause(context),
-                      ),
                       // Cancel button
                       IconButton(
                         iconSize: 20,
